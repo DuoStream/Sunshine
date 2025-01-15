@@ -20,39 +20,58 @@ set(WIX_TOOL_PATH "${CMAKE_BINARY_DIR}/.wix")
 file(MAKE_DIRECTORY ${WIX_TOOL_PATH})
 
 # Install WiX locally using dotnet
-execute_process(
-        COMMAND ${DOTNET_EXECUTABLE} tool install --tool-path ${WIX_TOOL_PATH} wix --version ${WIX_VERSION}
-        ERROR_VARIABLE WIX_INSTALL_OUTPUT
-        RESULT_VARIABLE WIX_INSTALL_RESULT
-)
-
-if(NOT WIX_INSTALL_RESULT EQUAL 0)
-    message(FATAL_ERROR "Failed to install WiX tools locally.
-     WiX packaging may not work correctly, error: ${WIX_INSTALL_OUTPUT}")
+#
+# A configure run on a machine that is not fetching anything cannot install the WiX tool again, and does not
+# need to: the tool the first configure installed is still sitting in this build directory. Asking for it a
+# second time makes an ordinary reconfigure - adding a test file is enough to trigger one - fail for a reason
+# that has nothing to do with the change, so tools that are already here are taken as satisfaction and the
+# fetch is only attempted when they are missing.
+set(WIX_TOOLS_PRESENT FALSE)
+if(EXISTS "${WIX_TOOL_PATH}/wix.exe" AND IS_DIRECTORY "${WIX_TOOL_PATH}/extensions")
+    file(GLOB WIX_INSTALLED_EXTENSIONS RELATIVE "${WIX_TOOL_PATH}/extensions" "${WIX_TOOL_PATH}/extensions/*")
+    list(LENGTH WIX_INSTALLED_EXTENSIONS WIX_INSTALLED_EXTENSION_COUNT)
+    if(WIX_INSTALLED_EXTENSION_COUNT GREATER 0)
+        set(WIX_TOOLS_PRESENT TRUE)
+    endif()
 endif()
 
-# Install WiX UI Extension
-execute_process(
-        COMMAND "${WIX_TOOL_PATH}/wix" extension add WixToolset.UI.wixext/${WIX_UI_VERSION}
-        WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
-        ERROR_VARIABLE WIX_UI_INSTALL_OUTPUT
-        RESULT_VARIABLE WIX_UI_INSTALL_RESULT
-)
+if(WIX_TOOLS_PRESENT)
+    message(STATUS "Using the WiX tools already installed at ${WIX_TOOL_PATH} (${WIX_INSTALLED_EXTENSION_COUNT} extension(s)); not fetching them")
+else()
+    execute_process(
+            COMMAND ${DOTNET_EXECUTABLE} tool install --tool-path ${WIX_TOOL_PATH} wix --version ${WIX_VERSION}
+            ERROR_VARIABLE WIX_INSTALL_OUTPUT
+            RESULT_VARIABLE WIX_INSTALL_RESULT
+    )
 
-if(NOT WIX_UI_INSTALL_RESULT EQUAL 0)
-    message(FATAL_ERROR "Failed to install WiX UI extension, error: ${WIX_UI_INSTALL_OUTPUT}")
-endif()
+    if(NOT WIX_INSTALL_RESULT EQUAL 0)
+        message(FATAL_ERROR "Failed to install WiX tools locally.
+         WiX packaging may not work correctly, error: ${WIX_INSTALL_OUTPUT}")
+    endif()
 
-# Install WiX Util Extension
-execute_process(
-        COMMAND "${WIX_TOOL_PATH}/wix" extension add WixToolset.Util.wixext/${WIX_UI_VERSION}
-        WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
-        ERROR_VARIABLE WIX_UTIL_INSTALL_OUTPUT
-        RESULT_VARIABLE WIX_UTIL_INSTALL_RESULT
-)
+    # Install WiX UI Extension
+    execute_process(
+            COMMAND "${WIX_TOOL_PATH}/wix" extension add WixToolset.UI.wixext/${WIX_UI_VERSION}
+            WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+            ERROR_VARIABLE WIX_UI_INSTALL_OUTPUT
+            RESULT_VARIABLE WIX_UI_INSTALL_RESULT
+    )
 
-if(NOT WIX_UTIL_INSTALL_RESULT EQUAL 0)
-    message(FATAL_ERROR "Failed to install WiX Util extension, error: ${WIX_UTIL_INSTALL_OUTPUT}")
+    if(NOT WIX_UI_INSTALL_RESULT EQUAL 0)
+        message(FATAL_ERROR "Failed to install WiX UI extension, error: ${WIX_UI_INSTALL_OUTPUT}")
+    endif()
+
+    # Install WiX Util Extension
+    execute_process(
+            COMMAND "${WIX_TOOL_PATH}/wix" extension add WixToolset.Util.wixext/${WIX_UI_VERSION}
+            WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+            ERROR_VARIABLE WIX_UTIL_INSTALL_OUTPUT
+            RESULT_VARIABLE WIX_UTIL_INSTALL_RESULT
+    )
+
+    if(NOT WIX_UTIL_INSTALL_RESULT EQUAL 0)
+        message(FATAL_ERROR "Failed to install WiX Util extension, error: ${WIX_UTIL_INSTALL_OUTPUT}")
+    endif()
 endif()
 
 # Set WiX-specific variables

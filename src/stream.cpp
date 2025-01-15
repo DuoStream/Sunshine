@@ -26,6 +26,7 @@ extern "C" {
 // local includes
 #include "config.h"
 #include "display_device.h"
+#include "duomic.h"
 #include "globals.h"
 #include "input.h"
 #include "logging.h"
@@ -503,6 +504,8 @@ namespace stream {
   struct session_t {
     config_t config;  ///< Stream or encoder configuration captured for the worker.
 
+    std::unique_ptr<duomic::microphone_t> microphone;  ///< This client's microphone bridge, created when the client first sends a frame.
+
     safe::mail_t mail;  ///< Mailbox used to distribute packets and lifecycle events.
 
     std::shared_ptr<input::input_t> input;  ///< Platform input device state for this stream.
@@ -745,6 +748,22 @@ namespace stream {
     // If we are using the encrypted control stream protocol, drop any messages that come off the wire unencrypted
     if (session->config.controlProtocolType == 13 && !reinjected && type != packetTypes[IDX_ENCRYPTED]) {
       BOOST_LOG(error) << "Dropping unencrypted message on encrypted control stream: "sv << util::hex(type).to_string_view();
+      return;
+    }
+
+    // A microphone frame is not a GameStream message: it is somebody's voice, and it is meant for the Duo
+    // session. It is routed here rather than left to the map below so that an unmapped type does not dump it
+    // into the log as hex, and only after the check above so that a frame only ever reaches the bridge out of
+    // the tunnel the session encrypted.
+    if (type == duomic::packet_type) {
+      if (duomic::allowed(session->config.mlFeatureFlags, session->config.controlProtocolType, reinjected)) {
+        if (!session->microphone) {
+          session->microphone = std::make_unique<duomic::microphone_t>();
+        }
+
+        session->microphone->submit(payload);
+      }
+
       return;
     }
 
@@ -2229,11 +2248,11 @@ namespace stream {
       // GPU scheduling enabled. If this happens, we will terminate ourselves and the service can restart.
       // The alternative is that Sunshine can never start another session until it's manually restarted.
       auto task = []() {
-        BOOST_LOG(fatal) << "Hang detected! Session failed to terminate in 10 seconds."sv;
+        BOOST_LOG(fatal) << "Hang detected! Session failed to terminate in 30 seconds."sv;
         logging::log_flush();
         lifetime::debug_trap();
       };
-      auto force_kill = task_pool.pushDelayed(task, 10s).task_id;
+      auto force_kill = task_pool.pushDelayed(task, 30s).task_id;
       auto fg = util::fail_guard([&force_kill]() {
         // Cancel the kill task if we manage to return from this function
         task_pool.cancel(force_kill);

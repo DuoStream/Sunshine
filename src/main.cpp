@@ -27,9 +27,6 @@
 
 // lib includes
 #include <rs.h>
-#ifdef _WIN32
-  #include <libvirtualhid/license.hpp>
-#endif
 
 // local includes
 #include "confighttp.h"
@@ -284,10 +281,6 @@ int main(int argc, char *argv[]) {
     return fn->second(argv[0], config::sunshine.cmd.argc, config::sunshine.cmd.argv);
   }
 
-#ifdef _WIN32
-  config::select_all_gamepad_drivers_if_licensed(lvh::get_license_status().license.licensed());
-#endif
-
   // Adding guard here first as it also performs recovery after crash,
   // otherwise people could theoretically end up without display output.
   // It also should be destroyed before forced shutdown to expedite the cleanup.
@@ -297,17 +290,11 @@ int main(int argc, char *argv[]) {
   }
 
 #ifdef _WIN32
-  // Modify relevant NVIDIA control panel settings if the system has corresponding gpu
-  if (nvprefs_instance.load()) {
-    // Restore global settings to the undo file left by improper termination of sunshine.exe
-    nvprefs_instance.restore_from_and_delete_undo_file_if_exists();
-    // Modify application settings for sunshine.exe
-    nvprefs_instance.modify_application_profile();
-    // Modify global settings, undo file is produced in the process to restore after improper termination
-    nvprefs_instance.modify_global_profile();
-    // Unload dynamic library to survive driver re-installation
-    nvprefs_instance.unload();
-  }
+  // Sunshine's NVIDIA control panel profiles are not applied. A Duo session renders through the
+  // DuoIdd display driver, so the per-application and global driver profiles sunshine would write
+  // have nothing to act on, and writing them leaves an undo file behind that outlives the session
+  // and survives a driver re-install. Nothing here touches the NVIDIA driver state; `sunshine
+  // restore-nvprefs-undo` remains available to undo profiles applied some other way.
 
   // Wait as long as possible to terminate Sunshine.exe during logoff/shutdown
   SetProcessShutdownParameters(0x100, SHUTDOWN_NORETRY);
@@ -506,10 +493,6 @@ int main(int argc, char *argv[]) {
 
   if (tray_is_enabled && config::sunshine.system_tray) {
     BOOST_LOG(info) << "Starting system tray"sv;
-#if defined(_WIN32) || defined(__APPLE__)
-    system_tray::prepare_tray_virtualhid_license();
-    system_tray::prepare_tray_virtualhid_driver();
-#endif
 #ifdef _WIN32
     // TODO: Windows has a weird bug where when running as a service and on the first Windows boot,
     // the tray icon would not appear even though Sunshine is running correctly otherwise.
@@ -563,14 +546,6 @@ int main(int argc, char *argv[]) {
 
   task_pool.stop();
   task_pool.join();
-
-#ifdef _WIN32
-  // Restore global NVIDIA control panel settings
-  if (nvprefs_instance.owning_undo_file() && nvprefs_instance.load()) {
-    nvprefs_instance.restore_global_profile();
-    nvprefs_instance.unload();
-  }
-#endif
 
   return lifetime::desired_exit_code;
 }

@@ -53,12 +53,6 @@ import {
 import SimpleIcon from './SimpleIcon.vue'
 
 export default {
-  props: {
-    installedVersionNotStable: {
-      type: Boolean,
-      default: false
-    }
-  },
   components: {
     SimpleIcon,
     AlertCircle,
@@ -68,8 +62,7 @@ export default {
   },
   computed: {
     documentationUrl() {
-      const docsVersion = this.installedVersionNotStable ? 'master' : 'latest'
-      return `https://docs.lizardbyte.dev/projects/sunshine/${docsVersion}/`
+      return 'https://docs.lizardbyte.dev/projects/sunshine/latest/'
     }
   }
 }

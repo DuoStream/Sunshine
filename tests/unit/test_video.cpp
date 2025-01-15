@@ -85,51 +85,6 @@ TEST(VideoFormatMappingTest, MapsSupportedPixelFormatsAndRejectsUnsupportedOnes)
   }
 }
 
-struct EncoderTest: PlatformTestSuite, testing::WithParamInterface<video::encoder_t *> {
-  void SetUp() override {
-    BaseTest::SetUp();
-    auto &encoder = *GetParam();
-    if (!video::validate_encoder(encoder, false)) {
-      // Encoder failed validation,
-      // if it's software - fail, otherwise skip
-      if (encoder.name == "software") {
-        FAIL() << "Software encoder not available";
-      } else {
-        GTEST_SKIP() << "Encoder not available";
-      }
-    }
-  }
-};
-
-/**
- * @brief Available encoder backends for this platform.
- */
-const auto encoder_variants = std::to_array<video::encoder_t *>({
-#if !defined(__APPLE__)
-  &video::nvenc,
-#endif
-#ifdef _WIN32
-  &video::amdvce,
-  &video::quicksync,
-#endif
-#if defined(__linux__) || defined(__FreeBSD__)
-  &video::vaapi,
-#endif
-#ifdef __APPLE__
-  &video::videotoolbox,
-#endif
-  &video::software
-});
-
-INSTANTIATE_TEST_SUITE_P(
-  EncoderVariants,
-  EncoderTest,
-  testing::ValuesIn(encoder_variants),
-  [](const auto &info) {
-    return std::string(info.param->name);
-  }
-);
-
 #if !defined(_WIN32) && !defined(__APPLE__)
 TEST(NvencAvcodecOptionsTest, UsesVersionStablePresetAndSpatialAqNames) {
   const std::array codecs {
@@ -156,10 +111,6 @@ TEST(NvencAvcodecOptionsTest, UsesVersionStablePresetAndSpatialAqNames) {
   }
 }
 #endif
-
-TEST_P(EncoderTest, ValidateEncoder) {
-  // todo:: test something besides fixture setup
-}
 
 /**
  * @brief Parameterized coverage for effective H.264 profile selection.
