@@ -2,625 +2,805 @@
  * @file src/platform/windows/input.cpp
  * @brief Definitions for input handling on Windows.
  */
-#ifndef DOXYGEN
-  #define WINVER 0x0A00
-#endif
-#ifdef DOXYGEN
-  /**
-   * @def CALLBACK
-   * @brief Windows callback calling convention marker.
-   */
-  #define CALLBACK
-#endif
+#define WINVER 0x0A00
 
 // platform includes
-#include <array>
 #include <Windows.h>
 
 // standard includes
-#include <memory>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <map>
+#include <optional>
 #include <thread>
-#include <vector>
-
-// lib includes
-#include <libvirtualhid/license.hpp>
-#include <ViGEm/Client.h>
 
 // local includes
-#include "input.h"
+#include "duo_battery.h"
+#include "keylayout.h"
 #include "misc.h"
 #include "src/config.h"
 #include "src/globals.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
-#include "src/platform/virtualhid_input.h"
+
+#ifdef __MINGW32__
+WINUSERAPI HSYNTHETICPOINTERDEVICE WINAPI CreateSyntheticPointerDevice(POINTER_INPUT_TYPE pointerType, ULONG maxCount, POINTER_FEEDBACK_MODE mode);
+WINUSERAPI BOOL WINAPI InjectSyntheticPointerInput(HSYNTHETICPOINTERDEVICE device, CONST POINTER_TYPE_INFO *pointerInfo, UINT32 count);
+WINUSERAPI VOID WINAPI DestroySyntheticPointerDevice(HSYNTHETICPOINTERDEVICE device);
+
+/**
+ * @brief The supported controller types.
+ */
+typedef enum _DUO_CONTROLLER_TYPE {
+  DuoControllerTypeXbox = 0,
+  DuoControllerTypeDualShock4 = 1,
+  DuoControllerTypeDualSense = 2,
+  DuoControllerTypeDualSenseEdge = 3,
+} DUO_CONTROLLER_TYPE;
+
+/**
+ * @brief Where a DuoHid output report came from.
+ */
+typedef enum _DUO_HID_OUTPUT_SOURCE {
+  DUO_HID_OUTPUT_SOURCE_HID_OUTPUT = 0,  // 0 = HID output report
+  DUO_HID_OUTPUT_SOURCE_HID_FEATURE = 1,  // 1 = HID feature report
+  DUO_HID_OUTPUT_SOURCE_XINPUT = 2,  // 2 = XInput rumble, taken by the XUSB companion
+  DUO_HID_OUTPUT_SOURCE_FEATURE_READ = 3,  // 3 = a feature report the consumer asked for
+} DUO_HID_OUTPUT_SOURCE;
+
+/**
+ * @brief Which decoded motor fields an output report actually carried.
+ *
+ * A feature read, a configuration write and an LED change all arrive through the same callback, and
+ * none of them carry a motor to report. That is not an error; it is why the report says what it holds
+ * instead of leaving the call site to guess from a report id.
+ */
+typedef enum _DUO_HID_OUTPUT_MOTOR_FIELDS {
+  DUO_HID_OUTPUT_MOTOR_LEFT = 0x1,
+  DUO_HID_OUTPUT_MOTOR_RIGHT = 0x2,
+} DUO_HID_OUTPUT_MOTOR_FIELDS;
+
+/**
+ * @brief One output report from a DuoHid controller, with this controller's profile already applied to
+ *        the one thing in it that this file needs a value for: the rumble motors.
+ *
+ * Which byte of an output report carries which motor is a property of the profile, not of the consumer.
+ * The DualSense and DualSense Edge put them at report bytes 3 and 4, the DualShock 4 at 4 and 5, and the
+ * Xbox profiles carry no HID rumble report at all because their rumble arrives through the XUSB
+ * companion. Decoding them here from a table of per-profile offsets is what misread a DualSense's
+ * rumble as its headphone volume, and what made every profile but one report the wrong motors.
+ *
+ * Layout must match DuoHid.h's DuoHidOutputReport.
+ */
+typedef struct _DuoHidOutputReport_t {
+  ULONG size;  // sizeof(DuoHidOutputReport), as the bridge that produced this report defines it
+  UCHAR source;  // DUO_HID_OUTPUT_SOURCE_*
+  UCHAR reportId;  // the HID report id, or 0 when the report carries none
+  USHORT reserved;
+  ULONG dataSize;
+  const UCHAR *data;  // the report bytes without the report id byte, valid only for the call
+  ULONG validFields;  // DUO_HID_OUTPUT_MOTOR_* bits
+  float leftMotor;  // 0.0..1.0 when DUO_HID_OUTPUT_MOTOR_LEFT is set
+  float rightMotor;  // 0.0..1.0 when DUO_HID_OUTPUT_MOTOR_RIGHT is set
+} DuoHidOutputReport_t;
+
+/**
+ * @brief Receives an output report from a DuoHid controller.
+ *
+ * @param context The context.
+ * @param report The report, valid only for the duration of the call.
+ */
+typedef void(CALLBACK *DuoHid_OutputCallback_t)(void *context, const DuoHidOutputReport_t *report);
+
+  /**
+   * @brief Button bit positions for DuoHidGamepadState_t::buttons.
+   *
+   * These are HIDMaestro's HMButton positions, not XInput's wButtons mask. The per-profile buttonMap in
+   * the profile JSON is written against these indices, so substituting XInput's bit numbers would land
+   * every button on the wrong control.
+   */
+  #define DUO_HID_BUTTON_A (1u << 0)
+  #define DUO_HID_BUTTON_B (1u << 1)
+  #define DUO_HID_BUTTON_X (1u << 2)
+  #define DUO_HID_BUTTON_Y (1u << 3)
+  #define DUO_HID_BUTTON_LEFT_BUMPER (1u << 4)
+  #define DUO_HID_BUTTON_RIGHT_BUMPER (1u << 5)
+  #define DUO_HID_BUTTON_BACK (1u << 6)
+  #define DUO_HID_BUTTON_START (1u << 7)
+  #define DUO_HID_BUTTON_LEFT_STICK (1u << 8)
+  #define DUO_HID_BUTTON_RIGHT_STICK (1u << 9)
+  #define DUO_HID_BUTTON_GUIDE (1u << 10)
+  #define DUO_HID_BUTTON_TOUCHPAD (1u << 11)
+  #define DUO_HID_BUTTON_SHARE (1u << 12)
+  #define DUO_HID_BUTTON_RIGHT_PADDLE (1u << 13)
+  #define DUO_HID_BUTTON_LEFT_PADDLE (1u << 14)
+  #define DUO_HID_BUTTON_MISC1 (1u << 15)
+  #define DUO_HID_BUTTON_RIGHT_PADDLE2 (1u << 16)
+  #define DUO_HID_BUTTON_LEFT_PADDLE2 (1u << 17)
+
+/**
+ * @brief One controller frame in the form DuoHid accepts.
+ *
+ * Analog values are normalized to 0.0..1.0, with 0.5 at rest for the sticks and 0.0 released for the
+ * triggers. DuoHid scales each one into the range the profile's descriptor actually declares, so a
+ * 10-bit Xbox trigger and a 16-bit stick are fed the same way.
+ *
+ * `hat` is 0 for neutral, otherwise the octant clockwise from north: 1 = up, 3 = right, 5 = down,
+ * 7 = left, with the diagonals on the even values.
+ *
+ * Layout must match DuoHid.h's DuoHidGamepadState.
+ */
+typedef struct _DuoHidGamepadState_t {
+  float leftStickX;
+  float leftStickY;
+  float rightStickX;
+  float rightStickY;
+  float leftTrigger;
+  float rightTrigger;
+  ULONG hat;
+  ULONG buttons;
+
+  /**
+   * The motion sensors, in the counts the pad's own sensor reports: a DualShock 4 or DualSense carries
+   * 8192 counts for an accelerometer at 1 g, and 16 counts for a gyroscope at one degree per second.
+   *
+   * The client sends m/s^2 and deg/s, so the conversion to the pad's counts belongs here, where which
+   * family is being presented is known, and DuoHid's job stays placing a count at the byte this
+   * controller's profile says that count lives at.
+   */
+  short gyroPitch;
+  short gyroYaw;
+  short gyroRoll;
+  short accelX;
+  short accelY;
+  short accelZ;
+
+  /**
+   * The battery, in the pad's own terms rather than a percentage.
+   *
+   * `batteryLevel` is the charge on the scale this family's pads use - 0 to 10 - and the bridge renders
+   * it through the table or reserved values the controller's profile declares for its battery byte, with
+   * `batteryCharging`, `batteryFull` and `headphonesConnected` feeding the state bits packed in that
+   * byte. A virtual pad has no cell, so what is stated here is exactly what the pad will report, and
+   * byte zero - what an unwritten battery byte is - is read by a Sony pad's consumers as a cell that is
+   * nearly flat.
+   */
+  unsigned char batteryLevel;
+  unsigned char batteryCharging;
+  unsigned char batteryFull;
+  unsigned char headphonesConnected;
+
+  /**
+   * The touchpad contacts, in the pad's own touchpad space: 1920 x 943 for the pads that have one.
+   *
+   * Only the records this controller's profile declares reach the wire, in declaration order. A record
+   * whose Active bit is clear is written by the bridge as lifted, which is the difference between a
+   * touchpad nobody is touching and one that reads as a finger pressed at its top-left corner.
+   */
+  ULONG touchpadFinger0Active;
+  ULONG touchpadFinger0X;
+  ULONG touchpadFinger0Y;
+  ULONG touchpadFinger1Active;
+  ULONG touchpadFinger1X;
+  ULONG touchpadFinger1Y;
+  ULONG touchpadFinger2Active;
+  ULONG touchpadFinger2X;
+  ULONG touchpadFinger2Y;
+  ULONG touchpadFinger3Active;
+  ULONG touchpadFinger3X;
+  ULONG touchpadFinger3Y;
+} DuoHidGamepadState_t;
+
+/**
+ * @brief Initializes the DuoHid library.
+ * @returns S_OK if the initialization was successful.
+ */
+WINUSERAPI HRESULT WINAPI DuoHid_Initialize();
+
+/**
+ * @brief Uninitializes the DuoHid library.
+ * @returns S_OK if the uninitialization was successful.
+ */
+WINUSERAPI HRESULT WINAPI DuoHid_Uninitialize();
+
+/**
+ * @brief Creates a new Duo controller from a HIDMaestro profile, restricted to a session.
+ * @param profileId The HIDMaestro profile id.
+ * @param sessionId The terminal session the device is restricted to.
+ * @param outputCallback Receives output reports. May be NULL.
+ * @param outputCallbackContext The callback context.
+ * @param controller Receives the created controller.
+ * @returns S_OK if the controller was created successfully.
+ */
+WINUSERAPI HRESULT WINAPI DuoHid_CreateController(const wchar_t *profileId, ULONG sessionId, DuoHid_OutputCallback_t outputCallback, void *outputCallbackContext, void **controller);
+
+/**
+ * @brief Removes a Duo controller.
+ * @param controller The controller to remove.
+ * @returns S_OK if the controller was removed successfully.
+ */
+WINUSERAPI HRESULT WINAPI DuoHid_RemoveController(void *controller);
+
+/**
+ * @brief Submits one controller frame.
+ *
+ * The frame is semantic, not a wire format. DuoHid encodes it into the report layout the controller's
+ * own HIDMaestro profile declares, and for Xbox-family profiles into the GIP payload the XUSB companion
+ * serves to XInput. This used to take raw bytes in a fixed layout, which is what let a retired
+ * DuoController report reach a HIDMaestro descriptor whose first six fields are axes.
+ *
+ * @param controller The controller to submit the frame to.
+ * @param state The frame.
+ * @returns S_OK if the frame was submitted.
+ */
+WINUSERAPI HRESULT WINAPI DuoHid_SubmitState(void *controller, const DuoHidGamepadState_t *state);
+
+/**
+ * @brief Reports the size of the controller frame as the loaded DuoHid.dll defines it.
+ *
+ * A frame is a struct handed over as a pointer, so a bridge and a consumer that disagree about its
+ * layout do not fail: the bridge reads fields that are not there. This is asked for once, at load,
+ * where a mismatch can be named.
+ */
+WINUSERAPI HRESULT WINAPI DuoHid_GetGamepadStateSize(ULONG *sizeOut);
+#endif
 
 namespace platf {
   using namespace std::literals;
 
-  /**
-   * @brief ViGEm client pointer released with `vigem_free`.
-   */
-  using client_t = util::safe_ptr<_VIGEM_CLIENT_T, &vigem_free>;
-  /**
-   * @brief ViGEm target pointer released with `vigem_target_free`.
-   */
-  using target_t = util::safe_ptr<_VIGEM_TARGET_T, &vigem_target_free>;
+  thread_local HDESK _lastKnownInputDesktop = nullptr;
+
+  constexpr touch_port_t target_touch_port {
+    0,
+    0,
+    65535,
+    65535
+  };
+
+  constexpr float duo_earth_gravity = 9.80665f;
 
   /**
-   * @brief Handle Xbox 360 virtual gamepad notification events.
+   * @brief The touchpad size the PlayStation pads report, in the units their touch records carry.
    *
-   * @param client ViGEm client.
-   * @param target ViGEm target.
-   * @param largeMotor Large motor strength.
-   * @param smallMotor Small motor strength.
-   * @param userdata User data pointer.
+   * A DualShock 4 and a DualSense describe a contact anywhere on the pad inside a 1920 x 943 space. The
+   * client sends normalized coordinates, so this is where they become pad coordinates.
    */
-  void CALLBACK x360_notify(
-    client_t::pointer client,
-    target_t::pointer target,
-    std::uint8_t largeMotor,
-    std::uint8_t smallMotor,
-    std::uint8_t /* led_number */,
-    void *userdata
-  );
+  constexpr float duo_touchpad_width = 1920.0f;
+  constexpr float duo_touchpad_height = 943.0f;
 
   /**
-   * @brief Handle DualShock 4 virtual gamepad notification events.
+   * @brief Converts an accelerometer reading to the counts these pads report.
    *
-   * @param client ViGEm client.
-   * @param target ViGEm target.
-   * @param largeMotor Large motor strength.
-   * @param smallMotor Small motor strength.
-   * @param led_color Requested lightbar color.
-   * @param userdata User data pointer.
+   * @param meters_per_second_squared The acceleration the client reported, in m/s^2.
+   * @return The count in the range the pad's own accelerometer field carries.
    */
-  void CALLBACK ds4_notify(
-    client_t::pointer client,
-    target_t::pointer target,
-    std::uint8_t largeMotor,
-    std::uint8_t smallMotor,
-    DS4_LIGHTBAR_COLOR /* led_color */,
-    void *userdata
-  );
-
-  /**
-   * @brief Last touch coordinates reported by a virtual gamepad.
-   */
-  struct gp_touch_context_t {
-    uint8_t pointerIndex;  ///< Pointer index.
-    uint16_t x;  ///< X.
-    uint16_t y;  ///< Y.
-  };
-
-  /**
-   * @brief ViGEm target and report buffers for one virtual gamepad.
-   */
-  struct gamepad_context_t {
-    target_t gp;  ///< Gp.
-    feedback_queue_t feedback_queue;  ///< Feedback queue.
-
-    union {
-      XUSB_REPORT x360;  ///< Current Xbox 360 controller report.
-      DS4_REPORT_EX ds4;  ///< Current DualShock 4 controller report.
-    } report;  ///< Current HID report for the virtual controller..
-
-    // Map from pointer ID to pointer index
-    std::map<uint32_t, uint8_t> pointer_id_map;  ///< Pointer ID map.
-    std::byte available_pointers;  ///< Byte mask of available DualShock 4 touch slots.
-
-    uint8_t client_relative_index;  ///< Client relative index.
-
-    thread_pool_util::ThreadPool::task_id_t repeat_task {};  ///< Repeat task.
-    std::chrono::steady_clock::time_point last_report_ts;  ///< Last report ts.
-
-    gamepad_feedback_msg_t last_rumble;  ///< Last rumble.
-    gamepad_feedback_msg_t last_rgb_led;  ///< Last RGB led.
-  };
-
-  constexpr float EARTH_G = 9.80665f;  ///< Meters per second squared represented by one gravity unit.
-
-/**
- * @def MPS2_TO_DS4_ACCEL(x)
- * @brief Macro for MPS2 TO DS4 ACCEL.
- */
-#define MPS2_TO_DS4_ACCEL(x) (int32_t) (((x) / EARTH_G) * 8192)
-/**
- * @def DPS_TO_DS4_GYRO(x)
- * @brief Macro for DPS TO DS4 GYRO.
- */
-#define DPS_TO_DS4_GYRO(x) (int32_t) ((x) * (1024 / 64))
-
-/**
- * @def APPLY_CALIBRATION(val, bias, scale)
- * @brief Macro for APPLY CALIBRATION.
- */
-#define APPLY_CALIBRATION(val, bias, scale) (int32_t) (((float) (val) + (bias)) / (scale))
-
-  /**
-   * @brief DS4 touch unused.
-   */
-  constexpr DS4_TOUCH ds4_touch_unused = {
-    .bPacketCounter = 0,
-    .bIsUpTrackingNum1 = 0x80,
-    .bTouchData1 = {0x00, 0x00, 0x00},
-    .bIsUpTrackingNum2 = 0x80,
-    .bTouchData2 = {0x00, 0x00, 0x00},
-  };
-
-  // See https://github.com/ViGEm/ViGEmBus/blob/22835473d17fbf0c4d4bb2f2d42fd692b6e44df4/sys/Ds4Pdo.cpp#L153-L164
-  /**
-   * @brief DS4 report init ex.
-   */
-  constexpr DS4_REPORT_EX ds4_report_init_ex = {
-    {{.bThumbLX = 0x80,
-      .bThumbLY = 0x80,
-      .bThumbRX = 0x80,
-      .bThumbRY = 0x80,
-      .wButtons = DS4_BUTTON_DPAD_NONE,
-      .bSpecial = 0,
-      .bTriggerL = 0,
-      .bTriggerR = 0,
-      .wTimestamp = 0,
-      .bBatteryLvl = 0xFF,
-      .wGyroX = 0,
-      .wGyroY = 0,
-      .wGyroZ = 0,
-      .wAccelX = 0,
-      .wAccelY = 0,
-      .wAccelZ = 0,
-      ._bUnknown1 = {0x00, 0x00, 0x00, 0x00, 0x00},
-      .bBatteryLvlSpecial = 0x1A,  // Wired - Full battery
-      ._bUnknown2 = {0x00, 0x00},
-      .bTouchPacketsN = 1,
-      .sCurrentTouch = ds4_touch_unused,
-      .sPreviousTouch = {ds4_touch_unused, ds4_touch_unused}}}
-  };
-
-  /**
-   * @brief Updates the DS4 input report with the provided motion data.
-   * @details Acceleration is in m/s^2 and gyro is in deg/s.
-   * @param gamepad The gamepad to update.
-   * @param motion_type The type of motion data.
-   * @param x X component of motion.
-   * @param y Y component of motion.
-   * @param z Z component of motion.
-   */
-  static void ds4_update_motion(gamepad_context_t &gamepad, uint8_t motion_type, float x, float y, float z) {
-    auto &report = gamepad.report.ds4.Report;
-
-    // Use int32 to process this data, so we can clamp if needed.
-    int32_t intX;
-    int32_t intY;
-    int32_t intZ;
-
-    switch (motion_type) {
-      case LI_MOTION_TYPE_ACCEL:
-        // Convert to the DS4's accelerometer scale
-        intX = MPS2_TO_DS4_ACCEL(x);
-        intY = MPS2_TO_DS4_ACCEL(y);
-        intZ = MPS2_TO_DS4_ACCEL(z);
-
-        // Apply the inverse of ViGEmBus's calibration data
-        intX = APPLY_CALIBRATION(intX, -297, 1.010796f);
-        intY = APPLY_CALIBRATION(intY, -42, 1.014614f);
-        intZ = APPLY_CALIBRATION(intZ, -512, 1.024768f);
-        break;
-      case LI_MOTION_TYPE_GYRO:
-        // Convert to the DS4's gyro scale
-        intX = DPS_TO_DS4_GYRO(x);
-        intY = DPS_TO_DS4_GYRO(y);
-        intZ = DPS_TO_DS4_GYRO(z);
-
-        // Apply the inverse of ViGEmBus's calibration data
-        intX = APPLY_CALIBRATION(intX, 1, 0.977596f);
-        intY = APPLY_CALIBRATION(intY, 0, 0.972370f);
-        intZ = APPLY_CALIBRATION(intZ, 0, 0.971550f);
-        break;
-      default:
-        return;
-    }
-
-    // Clamp the values to the range of the data type
-    intX = std::clamp(intX, INT16_MIN, INT16_MAX);
-    intY = std::clamp(intY, INT16_MIN, INT16_MAX);
-    intZ = std::clamp(intZ, INT16_MIN, INT16_MAX);
-
-    // Populate the report
-    switch (motion_type) {
-      case LI_MOTION_TYPE_ACCEL:
-        report.wAccelX = (int16_t) intX;
-        report.wAccelY = (int16_t) intY;
-        report.wAccelZ = (int16_t) intZ;
-        break;
-      case LI_MOTION_TYPE_GYRO:
-        report.wGyroX = (int16_t) intX;
-        report.wGyroY = (int16_t) intY;
-        report.wGyroZ = (int16_t) intZ;
-        break;
-      default:
-        return;
-    }
+  static int32_t duo_accel_counts(float meters_per_second_squared) {
+    return static_cast<int32_t>((meters_per_second_squared / duo_earth_gravity) * 8192.0f);
   }
 
   /**
-   * @brief ViGEm client connection and virtual gamepad collection.
+   * @brief Converts a gyroscope reading to the counts these pads report.
+   *
+   * @param degrees_per_second The rotation rate the client reported, in deg/s.
+   * @return The count in the range the pad's own gyroscope field carries.
    */
-  class vigem_t {
+  static int32_t duo_gyro_counts(float degrees_per_second) {
+    return static_cast<int32_t>(degrees_per_second * (1024.0f / 64.0f));
+  }
+
+  /**
+   * @brief Places one motion reading in a controller frame, clamped to what the pad can carry.
+   *
+   * The conversion happens here rather than in the bridge on purpose: m/s^2 and deg/s are the units the
+   * client uses, counts are the units this controller's profile declares, and DuoHid's job is only to put
+   * a count at the byte the profile says that count lives at.
+   *
+   * @param state The frame to write.
+   * @param counts The converted component values.
+   * @param first The frame field to write first into.
+   * @param second The frame field to write second into.
+   * @param third The frame field to write third into.
+   */
+  static void duo_put_motion(DuoHidGamepadState_t &state, int32_t x, int32_t y, int32_t z, short DuoHidGamepadState_t::*first, short DuoHidGamepadState_t::*second, short DuoHidGamepadState_t::*third) {
+    state.*first = (short) std::clamp(x, (int32_t) INT16_MIN, (int32_t) INT16_MAX);
+    state.*second = (short) std::clamp(y, (int32_t) INT16_MIN, (int32_t) INT16_MAX);
+    state.*third = (short) std::clamp(z, (int32_t) INT16_MIN, (int32_t) INT16_MAX);
+  }
+
+  struct gamepad_context_t {
+    // The DuoController handle
+    void *gp;
+
+    // The feedback queue used to report back vibration
+    feedback_queue_t feedback_queue;
+
+    // The controller type
+    DUO_CONTROLLER_TYPE type;
+
+    // The last frame submitted, held so an unchanged state can be skipped and so a newly allocated
+    // controller can be re-submitted in its resting state.
+    DuoHidGamepadState_t state;
+
+    // The client relative index
+    uint8_t client_relative_index;
+
+    // The last reported rumble motor states
+    gamepad_feedback_msg_t last_rumble;
+
+    /**
+     * The touch contacts this controller is holding, as the client's pointer id mapped to a touch record
+     * of this pad. A DualShock 4 and a DualSense each report two contacts, which is why only records 0
+     * and 1 are ever handed out.
+     */
+    std::map<uint32_t, uint8_t> pointer_id_map;
+
+    // The touch record slots still free, as a bitmask: bit 0 for record 0, bit 1 for record 1
+    uint8_t available_pointers = 0;
+  };
+
+  /// <summary>
+  /// Maps a Duo controller type to the HIDMaestro profile that presents the same hardware.
+  ///
+  /// The profile ids are the ones whose VID/PID match what DuoController.inf installed
+  /// (054C:0DF2 DualSense Edge, 054C:05C4 DualShock 4 v1), so a session sees the same device
+  /// identity it saw from the driver this replaces.
+  /// </summary>
+  static const wchar_t *duo_profile_id_for_type(DUO_CONTROLLER_TYPE type) {
+    switch (type) {
+      case DuoControllerTypeDualShock4:
+        return L"dualshock-4-v1";
+      case DuoControllerTypeDualSense:
+        return L"dualsense";
+      case DuoControllerTypeDualSenseEdge:
+        return L"dualsense-edge";
+      case DuoControllerTypeXbox:
+      default:
+        return L"xbox-360-wired";
+    }
+  }
+
+  class DuoHid_t {
   public:
     /**
-     * @brief Connect to ViGEm and prepare virtual gamepad slots.
-     *
-     * @return 0 on success; nonzero or negative platform status on failure.
+     * @brief Initializes the DuoHid helper class.
+     * @returns 0 if the initialization was successful.
      */
     int init() {
-      // Probe ViGEm during startup to see if we can successfully attach gamepads. This will allow us to
-      // immediately display the error message in the web UI even before the user tries to stream.
-      client_t probe_client {vigem_alloc()};
-      VIGEM_ERROR status = vigem_connect(probe_client.get());
-      if (!VIGEM_SUCCESS(status)) {
-        BOOST_LOG(warning) << "ViGEmBus is not installed or running, so its limited Xbox 360 and DualShock 4 gamepad support is unavailable"sv;
+      // Load the DuoHid.dll module
+      mDuoHid = LoadLibraryA("DuoHid.dll");
+
+      // We managed to load the DuoHid.dll module
+      if (mDuoHid == NULL) {
+        BOOST_LOG(fatal) << "DuoHid library failed to load!"sv;
         return -1;
-      } else {
-        vigem_disconnect(probe_client.get());
       }
 
+      // Get pointers to the DuoHid.dll functions
+      fnDuoHid_Initialize = (decltype(DuoHid_Initialize) *) GetProcAddress(mDuoHid, "DuoHid_Initialize");
+      fnDuoHid_Uninitialize = (decltype(DuoHid_Uninitialize) *) GetProcAddress(mDuoHid, "DuoHid_Uninitialize");
+      fnDuoHid_CreateController = (decltype(DuoHid_CreateController) *) GetProcAddress(mDuoHid, "DuoHid_CreateController");
+      fnDuoHid_RemoveController = (decltype(DuoHid_RemoveController) *) GetProcAddress(mDuoHid, "DuoHid_RemoveController");
+      fnDuoHid_SubmitState = (decltype(DuoHid_SubmitState) *) GetProcAddress(mDuoHid, "DuoHid_SubmitState");
+      fnDuoHid_GetGamepadStateSize = (decltype(DuoHid_GetGamepadStateSize) *) GetProcAddress(mDuoHid, "DuoHid_GetGamepadStateSize");
+
+      // Initialize the DuoHid API
+      if (fnDuoHid_Initialize == NULL || fnDuoHid_Uninitialize == NULL || fnDuoHid_CreateController == NULL || fnDuoHid_RemoveController == NULL || fnDuoHid_SubmitState == NULL || fnDuoHid_GetGamepadStateSize == NULL) {
+        // We failed to load the DuoHid library
+        BOOST_LOG(fatal) << "DuoHid library is unsupported!"sv;
+        return -1;
+      }
+
+      // The controller frame is a struct passed as a pointer, so a bridge and a consumer built against
+      // different layouts of it do not fail in any way either side can see: the bridge reads fields that
+      // are not there, and a controller answers with the previous frame. Ask the bridge what it built
+      // and refuse the pair here, where the mismatch can be named, rather than shipping a session whose
+      // gamepad half-works.
+      ULONG frameSize = 0;
+      if (FAILED(fnDuoHid_GetGamepadStateSize(&frameSize)) || frameSize != sizeof(DuoHidGamepadState_t)) {
+        BOOST_LOG(fatal) << "DuoHid.dll and this build disagree about the controller frame: the bridge is "
+                         << frameSize << " bytes, this build is " << sizeof(DuoHidGamepadState_t) << " bytes"sv;
+        return -1;
+      }
+
+      // Probe DuoHid during startup so we can show an error in the UI *before* a stream starts.
+      auto status = fnDuoHid_Initialize();
+      if (FAILED(status)) {
+        // We failed to initialize the DuoHid library
+        BOOST_LOG(fatal) << "DuoHid library failed to initialize! " << util::hex(status).to_string_view();
+        return -1;
+      }
+
+      // The session this process runs in. Every controller is restricted to it, so one user's devices
+      // are not visible to another session on the same machine - the isolation the DuoController
+      // driver used to apply from kernel mode.
+      DWORD session_id = 0;
+      if (!ProcessIdToSessionId(GetCurrentProcessId(), &session_id)) {
+        BOOST_LOG(fatal) << "Could not determine the current session id!"sv;
+        return -1;
+      }
+      mSessionId = session_id;
+
+      // Initialize the gamepad array
       gamepads.resize(MAX_GAMEPADS);
 
+      // Return success
       return 0;
     }
 
     /**
-     * @brief Attaches a new gamepad.
-     * @param id The gamepad ID.
-     * @param feedback_queue The queue for posting messages back to the client.
+     * @brief Allocates a new virtual gamepad.
+     * @param id The gamepad index.
+     * @param feedback_queue The feedback queue that will receive rumble events.
      * @param gp_type The type of gamepad.
-     * @return 0 on success.
+     * @returns 0 if the gamepad was successfully allocated.
      */
-    int alloc_gamepad_internal(const gamepad_id_t &id, feedback_queue_t &feedback_queue, VIGEM_TARGET_TYPE gp_type) {
+    int alloc_gamepad_internal(const gamepad_id_t &id, feedback_queue_t &feedback_queue, DUO_CONTROLLER_TYPE gp_type) {
+      // Cast the gamepad structure
       auto &gamepad = gamepads[id.globalIndex];
+
+      // Ensure the slot isn't already in use
       assert(!gamepad.gp);
 
+      // Set the gamepad type
+      gamepad.type = gp_type;
+
+      // Assign the client relative index
       gamepad.client_relative_index = id.clientRelativeIndex;
-      gamepad.last_report_ts = std::chrono::steady_clock::now();
 
-      // Establish a connect to the ViGEm driver if we don't have one yet
-      if (!client) {
-        BOOST_LOG(debug) << "Connecting to ViGEmBus driver"sv;
-        client.reset(vigem_alloc());
-
-        auto status = vigem_connect(client.get());
-        if (!VIGEM_SUCCESS(status)) {
-          BOOST_LOG(warning) << "Couldn't setup connection to ViGEm for gamepad support ["sv << util::hex(status).to_string_view() << ']';
-          client.reset();
-          return -1;
-        }
+      // Create the virtual gamepad, restricted to this process's session.
+      //
+      // The gamepad itself is passed as the callback context: HIDMaestro's output callback carries no
+      // controller handle, so the context is how an output report is attributed to a slot. The
+      // gamepads vector is sized once in init(), so this pointer stays valid.
+      const wchar_t *profile_id = duo_profile_id_for_type(gamepad.type);
+      auto status = fnDuoHid_CreateController ? fnDuoHid_CreateController(profile_id, mSessionId, &duo_output_cb, &gamepad, &gamepad.gp) : E_FAIL;
+      if (FAILED(status)) {
+        BOOST_LOG(error) << "Could not create controller: " << util::hex(status).to_string_view();
+        return -1;
       }
 
-      if (gp_type == Xbox360Wired) {
-        gamepad.gp.reset(vigem_target_x360_alloc());
-        XUSB_REPORT_INIT(&gamepad.report.x360);
-      } else {
-        gamepad.gp.reset(vigem_target_ds4_alloc());
+      // Put the controller into its resting state and submit that once, so the device reports a real
+      // idle gamepad from the moment it appears rather than whatever the shared section happened to
+      // hold: sticks centred, triggers released, hat neutral, no buttons, and the motion sensors at the
+      // reading a pad resting on a table gives - one gravity acting along the axis pointing up through
+      // it, no rotation. Touch records are left clear, which the bridge writes as lifted: a touchpad
+      // nobody is touching must read as nobody touching it, not as a finger pressed at its top-left
+      // corner.
+      gamepad.state = DuoHidGamepadState_t {};
+      gamepad.state.leftStickX = gamepad.state.leftStickY = 0.5f;
+      gamepad.state.rightStickX = gamepad.state.rightStickY = 0.5f;
 
-        // There is no equivalent DS4_REPORT_EX_INIT()
-        gamepad.report.ds4 = ds4_report_init_ex;
+      // A virtual pad has no cell, and leaving its battery byte unwritten is not a neutral choice: a
+      // DualShock 4 or DualSense report at level 0 reads as a nearly flat cell, so every shell, launcher
+      // and game that shows the charge would show this pad dying. The charge stated here is the charge the
+      // virtual pad this path replaces stated - DuoController/DuoController.c gave its pad PowerPercent 10
+      // with PowerState Charging - and it comes from duo_battery.h, so the tests and the lab probe measure
+      // the same values this path puts on the wire. A client that reads the charge off the pad it is
+      // holding replaces it with what it measured, in gamepad_battery() below.
+      //
+      // The full bit is held clear deliberately. A Sony report packs one power state, not a set of flags,
+      // into the bits above the level: DuoController/DUOCONTROLLER.H names that nibble's values as
+      // Discharging 0x0, Charging 0x1, Complete 0x2, AbnormalVoltage 0xA, AbnormalTemperature 0xB and
+      // ChargingError 0xF, and says the level is a charge only in the Discharging and Charging states.
+      // Naming charging and full together writes 0x3, which that list has no entry for, and a consumer
+      // that cannot name the state has no percentage to show - the outside view of a charge reported 0%.
+      constexpr auto rest = duo_battery_rest_fields();
+      gamepad.state.batteryLevel = rest.level;
+      gamepad.state.batteryCharging = rest.charging;
+      gamepad.state.batteryFull = rest.full;
 
-        // Set initial accelerometer and gyro state
-        ds4_update_motion(gamepad, LI_MOTION_TYPE_ACCEL, 0.0f, EARTH_G, 0.0f);
-        ds4_update_motion(gamepad, LI_MOTION_TYPE_GYRO, 0.0f, 0.0f, 0.0f);
+      if (gamepad.type != DuoControllerTypeXbox) {
+        duo_put_motion(gamepad.state, duo_accel_counts(0.0f), duo_accel_counts(duo_earth_gravity), duo_accel_counts(0.0f), &DuoHidGamepadState_t::accelX, &DuoHidGamepadState_t::accelY, &DuoHidGamepadState_t::accelZ);
+        duo_put_motion(gamepad.state, 0, 0, 0, &DuoHidGamepadState_t::gyroPitch, &DuoHidGamepadState_t::gyroYaw, &DuoHidGamepadState_t::gyroRoll);
 
-        // Request motion events from the client at 100 Hz
+        // A pad reports its touchpad and motion sensors only if the client is asked for them, so ask at
+        // the rate the pad itself reports them at and reserve the two contacts this pad can carry.
+        gamepad.available_pointers = 0x3;
+        gamepad.pointer_id_map.clear();
         feedback_queue->raise(gamepad_feedback_msg_t::make_motion_event_state(gamepad.client_relative_index, LI_MOTION_TYPE_ACCEL, 100));
         feedback_queue->raise(gamepad_feedback_msg_t::make_motion_event_state(gamepad.client_relative_index, LI_MOTION_TYPE_GYRO, 100));
-
-        // We support pointer index 0 and 1
-        gamepad.available_pointers = std::byte {0x3};
       }
 
-      auto status = vigem_target_add(client.get(), gamepad.gp.get());
-      if (!VIGEM_SUCCESS(status)) {
-        BOOST_LOG(error) << "Couldn't add Gamepad to ViGEm connection ["sv << util::hex(status).to_string_view() << ']';
+      SendState(id.globalIndex, gamepad.state);
 
-        return -1;
-      }
-
+      // Keep track of the feedback queue so we can report future rumble events
       gamepad.feedback_queue = std::move(feedback_queue);
 
-      if (gp_type == Xbox360Wired) {
-        status = vigem_target_x360_register_notification(client.get(), gamepad.gp.get(), x360_notify, this);
-      } else {
-        status = vigem_target_ds4_register_notification(client.get(), gamepad.gp.get(), ds4_notify, this);
-      }
-
-      if (!VIGEM_SUCCESS(status)) {
-        BOOST_LOG(warning) << "Couldn't register notifications for rumble support ["sv << util::hex(status).to_string_view() << ']';
-      }
-
+      // Gamepad allocated successfully
       return 0;
     }
 
     /**
-     * @brief Route an existing ViGEm gamepad's feedback to a resumed client.
-     *
-     * @param id Global and client-relative identifiers for the resumed controller.
-     * @param feedback_queue Queue used to return gamepad feedback to the resumed client.
-     * @return 0 when the target exists and was rebound; otherwise -1.
+     * @brief Points an allocated virtual gamepad at the feedback queue of a new client.
+     * @param nr The gamepad index.
+     * @param feedback_queue The feedback queue that will receive rumble events.
+     * @returns 0 if the gamepad was rebound.
      */
-    int rebind_gamepad(const gamepad_id_t &id, feedback_queue_t feedback_queue) {
-      if (id.globalIndex < 0 || id.globalIndex >= static_cast<int>(gamepads.size())) {
-        return -1;
-      }
-
-      auto &gamepad = gamepads[id.globalIndex];
-      if (!gamepad.gp || !vigem_target_is_attached(gamepad.gp.get())) {
-        return -1;
-      }
-
-      gamepad.client_relative_index = id.clientRelativeIndex;
-      gamepad.feedback_queue = std::move(feedback_queue);
-      gamepad.last_rumble = {};
-      gamepad.last_rgb_led = {};
-
-      if (gamepad.feedback_queue && vigem_target_get_type(gamepad.gp.get()) == DualShock4Wired) {
-        gamepad.feedback_queue->raise(gamepad_feedback_msg_t::make_motion_event_state(id.clientRelativeIndex, LI_MOTION_TYPE_ACCEL, 100));
-        gamepad.feedback_queue->raise(gamepad_feedback_msg_t::make_motion_event_state(id.clientRelativeIndex, LI_MOTION_TYPE_GYRO, 100));
-      }
-
-      return 0;
-    }
-
-    /**
-     * @brief Detaches the specified gamepad
-     * @param nr The gamepad.
-     */
-    void free_target(int nr) {
+    int rebind_gamepad(int nr, feedback_queue_t &feedback_queue) {
+      // Cast the gamepad structure
       auto &gamepad = gamepads[nr];
 
-      if (gamepad.repeat_task) {
-        task_pool.cancel(gamepad.repeat_task);
-        gamepad.repeat_task = nullptr;
+      // The gamepad has not been allocated
+      if (!gamepad.gp) {
+        return -1;
       }
 
-      if (gamepad.gp && vigem_target_is_attached(gamepad.gp.get())) {
-        auto status = vigem_target_remove(client.get(), gamepad.gp.get());
-        if (!VIGEM_SUCCESS(status)) {
-          BOOST_LOG(warning) << "Couldn't detach gamepad from ViGEm ["sv << util::hex(status).to_string_view() << ']';
+      // Rumble and motion events for this controller now go to the reconnected client
+      gamepad.feedback_queue = std::move(feedback_queue);
+
+      // Gamepad rebound successfully
+      return 0;
+    }
+
+    /**
+     * @brief Frees the given virtual gamepad.
+     * @param nr The gamepad index.
+     */
+    void free_target(int nr) {
+      // Cast the gamepad structure
+      auto &gamepad = gamepads[nr];
+
+      // The gamepad has been initialized
+      if (gamepad.gp) {
+        // Remove the virtual gamepad
+        auto status = fnDuoHid_RemoveController ? fnDuoHid_RemoveController(gamepad.gp) : E_FAIL;
+        if (FAILED(status)) {
+          BOOST_LOG(warning) << "Could not remove controller: " << util::hex(status).to_string_view();
         }
-      }
 
-      gamepad.gp.reset();
-
-      // Disconnect from ViGEm if we just removed the last gamepad
-      bool disconnect = true;
-      for (auto &attached_gamepad : gamepads) {
-        if (attached_gamepad.gp && vigem_target_is_attached(attached_gamepad.gp.get())) {
-          disconnect = false;
-          break;
-        }
-      }
-      if (disconnect) {
-        BOOST_LOG(debug) << "Disconnecting from ViGEmBus driver"sv;
-        vigem_disconnect(client.get());
-        client.reset();
+        // Reset the internal handle
+        gamepad.gp = NULL;
       }
     }
 
     /**
-     * @brief Pass rumble data back to the client.
-     * @param target The gamepad.
-     * @param largeMotor The large motor.
-     * @param smallMotor The small motor.
+     * @brief Submits one controller frame.
+     * @param nr The gamepad index.
+     * @param state The frame, in the semantic form DuoHid encodes against the profile's descriptor.
      */
-    void rumble(target_t::pointer target, std::uint8_t largeMotor, std::uint8_t smallMotor) {
-      for (int x = 0; x < gamepads.size(); ++x) {
-        auto &gamepad = gamepads[x];
+    void SendState(int nr, const DuoHidGamepadState_t &state) {
+      // Cast the gamepad structure
+      auto &gamepad = gamepads[nr];
 
-        if (gamepad.gp.get() == target) {
-          // Convert from 8-bit to 16-bit values
-          const auto normalizedLargeMotor = vigem::scale_rumble(largeMotor);
-          // Don't resend duplicate rumble data
-          if (const auto normalizedSmallMotor = vigem::scale_rumble(smallMotor); normalizedSmallMotor != gamepad.last_rumble.data.rumble.highfreq || normalizedLargeMotor != gamepad.last_rumble.data.rumble.lowfreq) {
-            // We have to use the client-relative index when communicating back to the client
-            gamepad_feedback_msg_t msg = gamepad_feedback_msg_t::make_rumble(
-              gamepad.client_relative_index,
-              normalizedLargeMotor,
-              normalizedSmallMotor
-            );
-            gamepad.feedback_queue->raise(msg);
-            gamepad.last_rumble = msg;
-          }
-          return;
+      // The gamepad has been initialized
+      if (gamepad.gp) {
+        auto status = fnDuoHid_SubmitState ? fnDuoHid_SubmitState(gamepad.gp, &state) : E_FAIL;
+        if (FAILED(status)) {
+          BOOST_LOG(error) << "Could not submit controller state: " << util::hex(status).to_string_view();
         }
       }
     }
 
     /**
-     * @brief Pass RGB LED data back to the client.
-     * @param target The gamepad.
-     * @param r The red channel.
-     * @param g The red channel.
-     * @param b The red channel.
+     * @brief Destroys the DuoController helper class.
      */
-    void set_rgb_led(target_t::pointer target, std::uint8_t r, std::uint8_t g, std::uint8_t b) {
-      for (int x = 0; x < gamepads.size(); ++x) {
-        auto &gamepad = gamepads[x];
-
-        if (gamepad.gp.get() == target) {
-          // Don't resend duplicate RGB data
-          if (r != gamepad.last_rgb_led.data.rgb_led.r || g != gamepad.last_rgb_led.data.rgb_led.g || b != gamepad.last_rgb_led.data.rgb_led.b) {
-            // We have to use the client-relative index when communicating back to the client
-            gamepad_feedback_msg_t msg = gamepad_feedback_msg_t::make_rgb_led(gamepad.client_relative_index, r, g, b);
-            gamepad.feedback_queue->raise(msg);
-            gamepad.last_rgb_led = msg;
+    ~DuoHid_t() {
+      // Iterate all gamepads
+      for (auto &gp : gamepads) {
+        // Skip gamepads that aren't in use
+        if (gp.gp) {
+          // We have access to the DuoController module exports
+          if (fnDuoHid_RemoveController != NULL) {
+            // Remove the controller
+            fnDuoHid_RemoveController(gp.gp);
           }
-          return;
+
+          // Reset the controller handle
+          gp.gp = NULL;
         }
       }
+
+      // We have access to the DuoController module exports
+      if (fnDuoHid_Uninitialize != NULL) {
+        // Uninitialize the DuoController module
+        fnDuoHid_Uninitialize();
+      }
+
+      // We mapped the DuoController module
+      if (mDuoHid != NULL) {
+        // Unmap the DuoController module
+        FreeLibrary(mDuoHid);
+
+        // Reset the module handle
+        mDuoHid = NULL;
+
+        // Reset the function pointers
+        fnDuoHid_Initialize = NULL;
+        fnDuoHid_Uninitialize = NULL;
+        fnDuoHid_CreateController = NULL;
+        fnDuoHid_RemoveController = NULL;
+        fnDuoHid_SubmitState = NULL;
+      }
     }
+
+    // The virtual gamepad vector
+    std::vector<gamepad_context_t> gamepads;
+
+  private:
+    // The DuoHid module handle
+    HMODULE mDuoHid;
+
+    // The DuoHid module exports
+    decltype(DuoHid_Initialize) *fnDuoHid_Initialize;
+    decltype(DuoHid_Uninitialize) *fnDuoHid_Uninitialize;
+    decltype(DuoHid_CreateController) *fnDuoHid_CreateController;
+    decltype(DuoHid_RemoveController) *fnDuoHid_RemoveController;
+    decltype(DuoHid_SubmitState) *fnDuoHid_SubmitState;
+    decltype(DuoHid_GetGamepadStateSize) *fnDuoHid_GetGamepadStateSize;
+
+    // The terminal session every controller is restricted to
+    DWORD mSessionId;
 
     /**
-     * @brief Detach all virtual gamepads and disconnect from the ViGEm client.
+     * @brief Receives an output report and raises the corresponding rumble feedback.
+     *
+     * DuoHid applies this controller's profile to its own output report and hands over the motor values
+     * already parsed, because which byte of an output report carries which motor is a property of the
+     * profile. A DualSense and a DualShock 4 disagree about that, and a report that is not rumble at all
+     * - a feature read, an LED change - arrives through the same callback carrying no motors.
+     *
+     * The motors arrive as 0.0 to 1.0, the scale the pad's own output report expresses them in, and are
+     * raised as the pair of 16-bit values the client protocol carries: the large motor as low frequency,
+     * the small motor as high frequency.
+     *
+     * @param context The gamepad this controller was created for.
+     * @param report The output report, valid only for the duration of this call.
      */
-    ~vigem_t() {
-      if (client) {
-        for (auto &gamepad : gamepads) {
-          if (gamepad.gp && vigem_target_is_attached(gamepad.gp.get())) {
-            auto status = vigem_target_remove(client.get(), gamepad.gp.get());
-            if (!VIGEM_SUCCESS(status)) {
-              BOOST_LOG(warning) << "Couldn't detach gamepad from ViGEm ["sv << util::hex(status).to_string_view() << ']';
-            }
-          }
-        }
+    static void CALLBACK duo_output_cb(void *context, const DuoHidOutputReport_t *report) {
+      // Cast the gamepad this report belongs to
+      auto *gp = reinterpret_cast<gamepad_context_t *>(context);
+      if (gp == NULL || report == NULL) {
+        return;
+      }
 
-        vigem_disconnect(client.get());
+      // A report from a bridge this file was not written against is not a report with no motors in it;
+      // it is a mismatch, and the two sizes have to agree before any field of it can be read.
+      if (report->size != sizeof(DuoHidOutputReport_t)) {
+        BOOST_LOG(warning) << "DuoHid handed an output report of "sv << report->size
+                           << " bytes to a build that expects "sv << sizeof(DuoHidOutputReport_t);
+        return;
+      }
+
+      // A report with no motors in it is not an error - feature reads and configuration writes arrive
+      // through the same callback and simply carry nothing to act on.
+      constexpr ULONG duoMotors = DUO_HID_OUTPUT_MOTOR_LEFT | DUO_HID_OUTPUT_MOTOR_RIGHT;
+      if ((report->validFields & duoMotors) != duoMotors) {
+        return;
+      }
+
+      // Scale the motor values from 0.0~1.0 to 0~65535
+      auto to_motor = [](float value) -> uint16_t {
+        if (value <= 0.0f) {
+          return 0;
+        }
+        if (value >= 1.0f) {
+          return UINT16_MAX;
+        }
+        return static_cast<uint16_t>(value * 65535.0f + 0.5f);
+      };
+      uint16_t low = to_motor(report->rightMotor);
+      uint16_t high = to_motor(report->leftMotor);
+
+      // Don't waste bandwidth reporting the same event over and over
+      if (low != gp->last_rumble.data.rumble.highfreq || high != gp->last_rumble.data.rumble.lowfreq) {
+        // Queue a rumble feedback message
+        gamepad_feedback_msg_t msg = gamepad_feedback_msg_t::make_rumble(gp->client_relative_index, high, low);
+        gp->feedback_queue->raise(msg);
+        gp->last_rumble = msg;
       }
     }
-
-    std::vector<gamepad_context_t> gamepads;  ///< Virtual gamepads owned by this ViGEm connection.
-
-    client_t client;  ///< ViGEm client connection used to create virtual gamepads.
   };
 
-  void CALLBACK x360_notify(
-    client_t::pointer client,
-    target_t::pointer target,
-    std::uint8_t largeMotor,
-    std::uint8_t smallMotor,
-    std::uint8_t /* led_number */,
-    void *userdata  // NOSONAR(cpp:S5008): ViGEm notification callbacks require a void pointer for user data.
-  ) {
-    BOOST_LOG(debug)
-      << "largeMotor: "sv << (int) largeMotor << std::endl
-      << "smallMotor: "sv << (int) smallMotor;
-
-    task_pool.push(&vigem_t::rumble, (vigem_t *) userdata, target, largeMotor, smallMotor);
-  }
-
-  void CALLBACK ds4_notify(
-    client_t::pointer client,
-    target_t::pointer target,
-    std::uint8_t largeMotor,
-    std::uint8_t smallMotor,
-    DS4_LIGHTBAR_COLOR led_color,
-    void *userdata  // NOSONAR(cpp:S5008): ViGEm notification callbacks require a void pointer for user data.
-  ) {
-    BOOST_LOG(debug)
-      << "largeMotor: "sv << (int) largeMotor << std::endl
-      << "smallMotor: "sv << (int) smallMotor << std::endl
-      << "LED: "sv << util::hex(led_color.Red).to_string_view() << ' '
-      << util::hex(led_color.Green).to_string_view() << ' '
-      << util::hex(led_color.Blue).to_string_view() << std::endl;
-
-    task_pool.push(&vigem_t::rumble, (vigem_t *) userdata, target, largeMotor, smallMotor);
-    task_pool.push(&vigem_t::set_rgb_led, (vigem_t *) userdata, target, led_color.Red, led_color.Green, led_color.Blue);
-  }
-
-  /**
-   * @brief Global virtual input device handles shared by clients.
-   */
   struct input_raw_t {
-    virtualhid::input_context_t virtualhid;  ///< libvirtualhid input context.
-    std::unique_ptr<vigem_t> vigem;  ///< ViGEm fallback context.
-  };
-
-  /**
-   * @brief Check whether the libvirtualhid runtime should receive gamepad allocations.
-   *
-   * Backends that do not require the installed Windows driver, such as the fake
-   * test backend, do not require a machine license.
-   *
-   * @param raw Global Windows input context.
-   * @return True when Virtual HID Driver gamepads are available and selected.
-   */
-  bool should_use_virtualhid_gamepads(const input_raw_t &raw) {
-    if (!raw.virtualhid.runtime) {
-      return false;
+    ~input_raw_t() {
+      delete duo;
     }
 
-    const auto &capabilities = raw.virtualhid.runtime->capabilities();
-    const auto licensed = !capabilities.requires_installed_driver || lvh::get_license_status().license.licensed();
-    return virtualhid::should_use_gamepad_runtime(capabilities, config::input.gamepad_driver, licensed);
-  }
+    DuoHid_t *duo;
 
-  /**
-   * @brief Return the gamepad choices supported by ViGEmBus.
-   *
-   * @param available Whether Sunshine can connect to ViGEmBus.
-   * @return Automatic, Xbox 360, and DualShock 4 choices with availability metadata.
-   */
-  std::vector<supported_gamepad_t> vigembus_supported_gamepads(const bool available) {
-    const auto reason = available ? "" : "gamepads.vigembus-not-available";
-    return {
-      {"auto", available, reason},
-      {"x360", available, reason},
-      {"ds4", available, reason},
-    };
-  }
+    decltype(CreateSyntheticPointerDevice) *fnCreateSyntheticPointerDevice;
+    decltype(InjectSyntheticPointerInput) *fnInjectSyntheticPointerInput;
+    decltype(DestroySyntheticPointerDevice) *fnDestroySyntheticPointerDevice;
+  };
 
   input_t input() {
     input_t result {new input_raw_t {}};
+    auto &raw = *(input_raw_t *) result.get();
 
-    if (auto &raw = *result; config::input.controller && !should_use_virtualhid_gamepads(raw) && virtualhid::should_try_vigembus_fallback(config::input.gamepad, false, config::input.gamepad_driver)) {
-      if (config::input.gamepad_driver == config::GAMEPAD_DRIVER_VIGEMBUS) {
-        BOOST_LOG(info) << "ViGEmBus is selected as the only virtual gamepad driver"sv;
-      } else if (raw.virtualhid.runtime && raw.virtualhid.runtime->capabilities().supports_gamepad) {
-        BOOST_LOG(info) << "Virtual HID Driver license is not valid; using the ViGEmBus gamepad fallback"sv;
-      }
-      auto vigem = std::make_unique<vigem_t>();
-      if (!vigem->init()) {
-        raw.vigem = std::move(vigem);
-      }
+    raw.duo = new DuoHid_t {};
+    if (raw.duo->init()) {
+      delete raw.duo;
+      raw.duo = nullptr;
     }
+
+    // Get pointers to virtual touch/pen input functions (Win10 1809+)
+    raw.fnCreateSyntheticPointerDevice = (decltype(CreateSyntheticPointerDevice) *) GetProcAddress(GetModuleHandleA("user32.dll"), "CreateSyntheticPointerDevice");
+    raw.fnInjectSyntheticPointerInput = (decltype(InjectSyntheticPointerInput) *) GetProcAddress(GetModuleHandleA("user32.dll"), "InjectSyntheticPointerInput");
+    raw.fnDestroySyntheticPointerDevice = (decltype(DestroySyntheticPointerDevice) *) GetProcAddress(GetModuleHandleA("user32.dll"), "DestroySyntheticPointerDevice");
 
     return result;
   }
 
   /**
-   * @brief Create the ViGEm fallback context if it is not already available.
-   *
-   * @param raw Platform input context.
-   * @return True when ViGEm fallback is available.
+   * @brief Calls SendInput() and switches input desktops if required.
+   * @param i The `INPUT` struct to send.
    */
-  bool ensure_vigem(input_raw_t *raw) {
-    if (raw->vigem) {
-      return true;
+  void send_input(INPUT &i) {
+  retry:
+    auto send = SendInput(1, &i, sizeof(INPUT));
+    if (send != 1) {
+      auto hDesk = syncThreadDesktop();
+      if (_lastKnownInputDesktop != hDesk) {
+        _lastKnownInputDesktop = hDesk;
+        goto retry;
+      }
+      BOOST_LOG(error) << "Couldn't send input"sv;
     }
-
-    auto vigem = std::make_unique<vigem_t>();
-    if (vigem->init()) {
-      return false;
-    }
-
-    raw->vigem = std::move(vigem);
-    return true;
   }
 
   /**
-   * @brief Check and explain whether a gamepad allocation may use ViGEmBus.
-   *
-   * @param virtualhid_selected Whether Virtual HID Driver was selected for the allocation.
-   * @return True when the allocation may continue through ViGEmBus.
+   * @brief Calls InjectSyntheticPointerInput() and switches input desktops if required.
+   * @details Must only be called if InjectSyntheticPointerInput() is available.
+   * @param input The global input context.
+   * @param device The synthetic pointer device handle.
+   * @param pointerInfo An array of `POINTER_TYPE_INFO` structs.
+   * @param count The number of elements in `pointerInfo`.
+   * @return true if input was successfully injected.
    */
-  bool should_allocate_vigembus_gamepad(const bool virtualhid_selected) {
-    if (!virtualhid::should_try_vigembus_fallback(config::input.gamepad, virtualhid_selected, config::input.gamepad_driver)) {
-      if (config::input.gamepad_driver == config::GAMEPAD_DRIVER_VIRTUALHID && !virtualhid_selected) {
-        BOOST_LOG(warning) << "Virtual HID Driver is selected but is unavailable or unlicensed; ViGEmBus fallback is disabled by configuration"sv;
-      } else {
-        BOOST_LOG(warning) << "libvirtualhid could not create the requested gamepad profile, and ViGEm fallback cannot emulate "sv << config::input.gamepad;
+  bool inject_synthetic_pointer_input(input_raw_t *input, HSYNTHETICPOINTERDEVICE device, const POINTER_TYPE_INFO *pointerInfo, UINT32 count) {
+  retry:
+    if (!input->fnInjectSyntheticPointerInput(device, pointerInfo, count)) {
+      auto hDesk = syncThreadDesktop();
+      if (_lastKnownInputDesktop != hDesk) {
+        _lastKnownInputDesktop = hDesk;
+        goto retry;
       }
       return false;
-    }
-
-    if (!virtualhid_selected && !virtualhid::should_try_vigembus_fallback(config::input.gamepad, true, config::input.gamepad_driver)) {
-      BOOST_LOG(warning) << "Configured gamepad profile '"sv << config::input.gamepad
-                         << "' is unavailable; using ViGEmBus automatic selection because Virtual HID Driver is not usable"sv;
     }
     return true;
   }
 
-  virtualhid::input_context_t &virtualhid::get_input_context(input_t &input) {
-    return input->virtualhid;
+  void abs_mouse(input_t &input, const touch_port_t &touch_port, float x, float y) {
+    INPUT i {};
+
+    i.type = INPUT_MOUSE;
+    auto &mi = i.mi;
+
+    mi.dwFlags =
+      MOUSEEVENTF_MOVE |
+      MOUSEEVENTF_ABSOLUTE |
+
+      // MOUSEEVENTF_VIRTUALDESK maps to the entirety of the desktop rather than the primary desktop
+      MOUSEEVENTF_VIRTUALDESK;
+
+    auto scaled_x = std::lround((x + touch_port.offset_x) * ((float) target_touch_port.width / (float) touch_port.width));
+    auto scaled_y = std::lround((y + touch_port.offset_y) * ((float) target_touch_port.height / (float) touch_port.height));
+
+    mi.dx = scaled_x;
+    mi.dy = scaled_y;
+
+    send_input(i);
+  }
+
+  void move_mouse(input_t &input, int deltaX, int deltaY) {
+    INPUT i {};
+
+    i.type = INPUT_MOUSE;
+    auto &mi = i.mi;
+
+    mi.dwFlags = MOUSEEVENTF_MOVE;
+    mi.dx = deltaX;
+    mi.dy = deltaY;
+
+    send_input(i);
+  }
+
+  void move_mouse(input_t &input, const touch_port_t & /*touch_port*/, int deltaX, int deltaY) {
+    // SendInput relative motion is already measured in screen pixels, so the client surface the
+    // deltas were taken from does not change them. The overload exists for backends that report
+    // motion in raw device units.
+    move_mouse(input, deltaX, deltaY);
   }
 
   std::optional<util::point_t> get_mouse_loc(input_t & /*input*/) {
@@ -635,19 +815,150 @@ namespace platf {
     };
   }
 
-  /**
-   * @brief Per-client virtual devices for touch and pen input.
-   */
-  struct client_input_raw_t: public client_input_t {
-    /**
-     * @brief Create per-client raw input devices for touch and pen events.
-     *
-     * @param input Platform input backend that receives the event.
-     */
-    explicit client_input_raw_t(input_t &input):
-        virtualhid {input->virtualhid} {}
+  void button_mouse(input_t &input, int button, bool release) {
+    INPUT i {};
 
-    virtualhid::client_context_t virtualhid;  ///< libvirtualhid client context.
+    i.type = INPUT_MOUSE;
+    auto &mi = i.mi;
+
+    if (button == 1) {
+      mi.dwFlags = release ? MOUSEEVENTF_LEFTUP : MOUSEEVENTF_LEFTDOWN;
+    } else if (button == 2) {
+      mi.dwFlags = release ? MOUSEEVENTF_MIDDLEUP : MOUSEEVENTF_MIDDLEDOWN;
+    } else if (button == 3) {
+      mi.dwFlags = release ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_RIGHTDOWN;
+    } else if (button == 4) {
+      mi.dwFlags = release ? MOUSEEVENTF_XUP : MOUSEEVENTF_XDOWN;
+      mi.mouseData = XBUTTON1;
+    } else {
+      mi.dwFlags = release ? MOUSEEVENTF_XUP : MOUSEEVENTF_XDOWN;
+      mi.mouseData = XBUTTON2;
+    }
+
+    send_input(i);
+  }
+
+  void scroll(input_t &input, int distance) {
+    INPUT i {};
+
+    i.type = INPUT_MOUSE;
+    auto &mi = i.mi;
+
+    mi.dwFlags = MOUSEEVENTF_WHEEL;
+    mi.mouseData = distance;
+
+    send_input(i);
+  }
+
+  void hscroll(input_t &input, int distance) {
+    INPUT i {};
+
+    i.type = INPUT_MOUSE;
+    auto &mi = i.mi;
+
+    mi.dwFlags = MOUSEEVENTF_HWHEEL;
+    mi.mouseData = distance;
+
+    send_input(i);
+  }
+
+  void keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags, bool extended) {
+    INPUT i {};
+    i.type = INPUT_KEYBOARD;
+    auto &ki = i.ki;
+
+    // If the client did not normalize this VK code to a US English layout, we can't accurately convert it to a scancode.
+    // If we're set to always send scancodes, we will use the current keyboard layout to convert to a scancode. This will
+    // assume the client and host have the same keyboard layout, but it's probably better than always using US English.
+    if (!(flags & SS_KBE_FLAG_NON_NORMALIZED)) {
+      // Mask off the extended key byte
+      ki.wScan = VK_TO_SCANCODE_MAP[modcode & 0xFF];
+    } else if (config::input.always_send_scancodes && modcode != VK_LWIN && modcode != VK_RWIN && modcode != VK_PAUSE) {
+      // For some reason, MapVirtualKey(VK_LWIN, MAPVK_VK_TO_VSC) doesn't seem to work :/
+      ki.wScan = MapVirtualKey(modcode, MAPVK_VK_TO_VSC);
+    }
+
+    // If we can map this to a scancode, send it as a scancode for maximum game compatibility.
+    if (ki.wScan) {
+      ki.dwFlags = KEYEVENTF_SCANCODE;
+    } else {
+      // If there is no scancode mapping or it's non-normalized, send it as a regular VK event.
+      ki.wVk = modcode;
+    }
+
+    // https://docs.microsoft.com/en-us/windows/win32/inputdev/about-keyboard-input#keystroke-message-flags
+    // A client that sends scancodes reports the extended-key flag itself. The table below covers
+    // clients that do not report it.
+    if (extended) {
+      ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+    }
+
+    switch (modcode) {
+      case VK_LWIN:
+      case VK_RWIN:
+      case VK_RMENU:
+      case VK_RCONTROL:
+      case VK_INSERT:
+      case VK_DELETE:
+      case VK_HOME:
+      case VK_END:
+      case VK_PRIOR:
+      case VK_NEXT:
+      case VK_UP:
+      case VK_DOWN:
+      case VK_LEFT:
+      case VK_RIGHT:
+      case VK_DIVIDE:
+      case VK_APPS:
+        ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+        break;
+      default:
+        break;
+    }
+
+    if (release) {
+      ki.dwFlags |= KEYEVENTF_KEYUP;
+    }
+
+    send_input(i);
+  }
+
+  struct client_input_raw_t: public client_input_t {
+    client_input_raw_t(input_t &input) {
+      global = (input_raw_t *) input.get();
+    }
+
+    ~client_input_raw_t() override {
+      if (penRepeatTask) {
+        task_pool.cancel(penRepeatTask);
+      }
+      if (touchRepeatTask) {
+        task_pool.cancel(touchRepeatTask);
+      }
+
+      if (pen) {
+        global->fnDestroySyntheticPointerDevice(pen);
+      }
+      if (touch) {
+        global->fnDestroySyntheticPointerDevice(touch);
+      }
+    }
+
+    input_raw_t *global;
+
+    // Device state and handles for pen and touch input must be stored in the per-client
+    // input context, because each connected client may be sending their own independent
+    // pen/touch events. To maintain separation, we expose separate pen and touch devices
+    // for each client.
+
+    HSYNTHETICPOINTERDEVICE pen {};
+    POINTER_TYPE_INFO penInfo {};
+    thread_pool_util::ThreadPool::task_id_t penRepeatTask {};
+
+    HSYNTHETICPOINTERDEVICE touch {};
+    POINTER_TYPE_INFO touchInfo[10] {};
+    UINT32 activeTouchSlots {};
+    thread_pool_util::ThreadPool::task_id_t touchRepeatTask {};
   };
 
   /**
@@ -659,52 +970,518 @@ namespace platf {
     return std::make_unique<client_input_raw_t>(input);
   }
 
-  virtualhid::client_context_t &virtualhid::get_client_context(client_input_t *input) {
-    return static_cast<client_input_raw_t *>(input)->virtualhid;
+  /**
+   * @brief Compacts the touch slots into a contiguous block and updates the active count.
+   * @details Since this swaps entries around, all slot pointers/references are invalid after compaction.
+   * @param raw The client-specific input context.
+   */
+  void perform_touch_compaction(client_input_raw_t *raw) {
+    // Windows requires all active touches be contiguous when fed into InjectSyntheticPointerInput().
+    UINT32 i;
+    for (i = 0; i < ARRAYSIZE(raw->touchInfo); i++) {
+      if (raw->touchInfo[i].touchInfo.pointerInfo.pointerFlags == POINTER_FLAG_NONE) {
+        // This is an empty slot. Look for a later entry to move into this slot.
+        for (UINT32 j = i + 1; j < ARRAYSIZE(raw->touchInfo); j++) {
+          if (raw->touchInfo[j].touchInfo.pointerInfo.pointerFlags != POINTER_FLAG_NONE) {
+            std::swap(raw->touchInfo[i], raw->touchInfo[j]);
+            break;
+          }
+        }
+
+        // If we didn't find anything, we've reached the end of active slots.
+        if (raw->touchInfo[i].touchInfo.pointerInfo.pointerFlags == POINTER_FLAG_NONE) {
+          break;
+        }
+      }
+    }
+
+    // Update the number of active touch slots
+    raw->activeTouchSlots = i;
   }
 
-  int alloc_gamepad(input_t &input, const gamepad_id_t &id, const gamepad_arrival_t &metadata, feedback_queue_t feedback_queue) {
-    auto raw = (input_raw_t *) input.get();
-    const auto use_virtualhid = should_use_virtualhid_gamepads(*raw);
+  /**
+   * @brief Gets a pointer slot by client-relative pointer ID, claiming a new one if necessary.
+   * @param raw The raw client-specific input context.
+   * @param pointerId The client's pointer ID.
+   * @param eventType The LI_TOUCH_EVENT value from the client.
+   * @return A pointer to the slot entry.
+   */
+  POINTER_TYPE_INFO *pointer_by_id(client_input_raw_t *raw, uint32_t pointerId, uint8_t eventType) {
+    // Compact active touches into a single contiguous block
+    perform_touch_compaction(raw);
 
-    if (use_virtualhid && virtualhid::alloc_gamepad(raw->virtualhid, id, metadata, feedback_queue) == 0) {
-      return 0;
+    // Try to find a matching pointer ID
+    for (UINT32 i = 0; i < ARRAYSIZE(raw->touchInfo); i++) {
+      if (raw->touchInfo[i].touchInfo.pointerInfo.pointerId == pointerId && raw->touchInfo[i].touchInfo.pointerInfo.pointerFlags != POINTER_FLAG_NONE) {
+        if (eventType == LI_TOUCH_EVENT_DOWN && (raw->touchInfo[i].touchInfo.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT)) {
+          BOOST_LOG(warning) << "Pointer "sv << pointerId << " already down. Did the client drop an up/cancel event?"sv;
+        }
+
+        return &raw->touchInfo[i];
+      }
     }
 
-    if (!should_allocate_vigembus_gamepad(use_virtualhid)) {
-      return -1;
+    if (eventType != LI_TOUCH_EVENT_HOVER && eventType != LI_TOUCH_EVENT_DOWN) {
+      BOOST_LOG(warning) << "Unexpected new pointer "sv << pointerId << " for event "sv << (uint32_t) eventType << ". Did the client drop a down/hover event?"sv;
     }
 
-    if (!ensure_vigem(raw)) {
-      return -1;
+    // If there was none, grab an unused entry and increment the active slot count
+    for (UINT32 i = 0; i < ARRAYSIZE(raw->touchInfo); i++) {
+      if (raw->touchInfo[i].touchInfo.pointerInfo.pointerFlags == POINTER_FLAG_NONE) {
+        raw->touchInfo[i].touchInfo.pointerInfo.pointerId = pointerId;
+        raw->activeTouchSlots = i + 1;
+        return &raw->touchInfo[i];
+      }
     }
 
-    VIGEM_TARGET_TYPE selectedGamepadType;
+    return nullptr;
+  }
 
-    if (config::input.gamepad == "x360"sv) {
-      BOOST_LOG(info) << "Gamepad " << id.globalIndex << " will be Xbox 360 controller (manual selection)"sv;
-      selectedGamepadType = Xbox360Wired;
-    } else if (config::input.gamepad == "ds4"sv) {
-      BOOST_LOG(info) << "Gamepad " << id.globalIndex << " will be DualShock 4 controller (manual selection)"sv;
-      selectedGamepadType = DualShock4Wired;
-    } else if (metadata.type == LI_CTYPE_PS) {
-      BOOST_LOG(info) << "Gamepad " << id.globalIndex << " will be DualShock 4 controller (auto-selected by client-reported type)"sv;
-      selectedGamepadType = DualShock4Wired;
-    } else if (metadata.type == LI_CTYPE_XBOX) {
-      BOOST_LOG(info) << "Gamepad " << id.globalIndex << " will be Xbox 360 controller (auto-selected by client-reported type)"sv;
-      selectedGamepadType = Xbox360Wired;
-    } else if (config::input.motion_as_ds4 && (metadata.capabilities & (LI_CCAP_ACCEL | LI_CCAP_GYRO))) {
-      BOOST_LOG(info) << "Gamepad " << id.globalIndex << " will be DualShock 4 controller (auto-selected by motion sensor presence)"sv;
-      selectedGamepadType = DualShock4Wired;
-    } else if (config::input.touchpad_as_ds4 && (metadata.capabilities & LI_CCAP_TOUCHPAD)) {
-      BOOST_LOG(info) << "Gamepad " << id.globalIndex << " will be DualShock 4 controller (auto-selected by touchpad presence)"sv;
-      selectedGamepadType = DualShock4Wired;
+  /**
+   * @brief Populate common `POINTER_INFO` members shared between pen and touch events.
+   * @param pointerInfo The pointer info to populate.
+   * @param touchPort The current viewport for translating to screen coordinates.
+   * @param eventType The type of touch/pen event.
+   * @param x The normalized 0.0-1.0 X coordinate.
+   * @param y The normalized 0.0-1.0 Y coordinate.
+   */
+  void populate_common_pointer_info(POINTER_INFO &pointerInfo, const touch_port_t &touchPort, uint8_t eventType, float x, float y) {
+    switch (eventType) {
+      case LI_TOUCH_EVENT_HOVER:
+        pointerInfo.pointerFlags &= ~POINTER_FLAG_INCONTACT;
+        pointerInfo.pointerFlags |= POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE;
+        pointerInfo.ptPixelLocation.x = x * touchPort.width + touchPort.offset_x;
+        pointerInfo.ptPixelLocation.y = y * touchPort.height + touchPort.offset_y;
+        break;
+      case LI_TOUCH_EVENT_DOWN:
+        pointerInfo.pointerFlags |= POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN;
+        pointerInfo.ptPixelLocation.x = x * touchPort.width + touchPort.offset_x;
+        pointerInfo.ptPixelLocation.y = y * touchPort.height + touchPort.offset_y;
+        break;
+      case LI_TOUCH_EVENT_UP:
+        // We expect to get another LI_TOUCH_EVENT_HOVER if the pointer remains in range
+        pointerInfo.pointerFlags &= ~(POINTER_FLAG_INCONTACT | POINTER_FLAG_INRANGE);
+        pointerInfo.pointerFlags |= POINTER_FLAG_UP;
+        break;
+      case LI_TOUCH_EVENT_MOVE:
+        pointerInfo.pointerFlags |= POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE;
+        pointerInfo.ptPixelLocation.x = x * touchPort.width + touchPort.offset_x;
+        pointerInfo.ptPixelLocation.y = y * touchPort.height + touchPort.offset_y;
+        break;
+      case LI_TOUCH_EVENT_CANCEL:
+      case LI_TOUCH_EVENT_CANCEL_ALL:
+        // If we were in contact with the touch surface at the time of the cancellation,
+        // we'll set POINTER_FLAG_UP, otherwise set POINTER_FLAG_UPDATE.
+        if (pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) {
+          pointerInfo.pointerFlags |= POINTER_FLAG_UP;
+        } else {
+          pointerInfo.pointerFlags |= POINTER_FLAG_UPDATE;
+        }
+        pointerInfo.pointerFlags &= ~(POINTER_FLAG_INCONTACT | POINTER_FLAG_INRANGE);
+        pointerInfo.pointerFlags |= POINTER_FLAG_CANCELED;
+        break;
+      case LI_TOUCH_EVENT_HOVER_LEAVE:
+        pointerInfo.pointerFlags &= ~(POINTER_FLAG_INCONTACT | POINTER_FLAG_INRANGE);
+        pointerInfo.pointerFlags |= POINTER_FLAG_UPDATE;
+        break;
+      case LI_TOUCH_EVENT_BUTTON_ONLY:
+        // On Windows, we can only pass buttons if we have an active pointer
+        if (pointerInfo.pointerFlags != POINTER_FLAG_NONE) {
+          pointerInfo.pointerFlags |= POINTER_FLAG_UPDATE;
+        }
+        break;
+      default:
+        BOOST_LOG(warning) << "Unknown touch event: "sv << (uint32_t) eventType;
+        break;
+    }
+  }
+
+  // Active pointer interactions sent via InjectSyntheticPointerInput() seem to be automatically
+  // cancelled by Windows if not repeated/updated within about a second. To avoid this, refresh
+  // the injected input periodically.
+  constexpr auto ISPI_REPEAT_INTERVAL = 50ms;
+
+  /**
+   * @brief Repeats the current touch state to avoid the interactions timing out.
+   * @param raw The raw client-specific input context.
+   */
+  void repeat_touch(client_input_raw_t *raw) {
+    if (!inject_synthetic_pointer_input(raw->global, raw->touch, raw->touchInfo, raw->activeTouchSlots)) {
+      auto err = GetLastError();
+      BOOST_LOG(warning) << "Failed to refresh virtual touch input: "sv << err;
+    }
+
+    raw->touchRepeatTask = task_pool.pushDelayed(repeat_touch, ISPI_REPEAT_INTERVAL, raw).task_id;
+  }
+
+  /**
+   * @brief Repeats the current pen state to avoid the interactions timing out.
+   * @param raw The raw client-specific input context.
+   */
+  void repeat_pen(client_input_raw_t *raw) {
+    if (!inject_synthetic_pointer_input(raw->global, raw->pen, &raw->penInfo, 1)) {
+      auto err = GetLastError();
+      BOOST_LOG(warning) << "Failed to refresh virtual pen input: "sv << err;
+    }
+
+    raw->penRepeatTask = task_pool.pushDelayed(repeat_pen, ISPI_REPEAT_INTERVAL, raw).task_id;
+  }
+
+  /**
+   * @brief Cancels all active touches.
+   * @param raw The raw client-specific input context.
+   */
+  void cancel_all_active_touches(client_input_raw_t *raw) {
+    // Cancel touch repeat callbacks
+    if (raw->touchRepeatTask) {
+      task_pool.cancel(raw->touchRepeatTask);
+      raw->touchRepeatTask = nullptr;
+    }
+
+    // Compact touches to update activeTouchSlots
+    perform_touch_compaction(raw);
+
+    // If we have active slots, cancel them all
+    if (raw->activeTouchSlots > 0) {
+      for (UINT32 i = 0; i < raw->activeTouchSlots; i++) {
+        populate_common_pointer_info(raw->touchInfo[i].touchInfo.pointerInfo, {}, LI_TOUCH_EVENT_CANCEL_ALL, 0.0f, 0.0f);
+        raw->touchInfo[i].touchInfo.touchMask = TOUCH_MASK_NONE;
+      }
+      if (!inject_synthetic_pointer_input(raw->global, raw->touch, raw->touchInfo, raw->activeTouchSlots)) {
+        auto err = GetLastError();
+        BOOST_LOG(warning) << "Failed to cancel all virtual touch input: "sv << err;
+      }
+    }
+
+    // Zero all touch state
+    std::memset(raw->touchInfo, 0, sizeof(raw->touchInfo));
+    raw->activeTouchSlots = 0;
+  }
+
+  // These are edge-triggered pointer state flags that should always be cleared next frame
+  constexpr auto EDGE_TRIGGERED_POINTER_FLAGS = POINTER_FLAG_DOWN | POINTER_FLAG_UP | POINTER_FLAG_CANCELED | POINTER_FLAG_UPDATE;
+
+  /**
+   * @brief Sends a touch event to the OS.
+   * @param input The client-specific input context.
+   * @param touch_port The current viewport for translating to screen coordinates.
+   * @param touch The touch event.
+   */
+  void touch_update(client_input_t *input, const touch_port_t &touch_port, const touch_input_t &touch) {
+    auto raw = (client_input_raw_t *) input;
+
+    // Bail if we're not running on an OS that supports virtual touch input
+    if (!raw->global->fnCreateSyntheticPointerDevice || !raw->global->fnInjectSyntheticPointerInput || !raw->global->fnDestroySyntheticPointerDevice) {
+      BOOST_LOG(warning) << "Touch input requires Windows 10 1809 or later"sv;
+      return;
+    }
+
+    // If there's not already a virtual touch device, create one now
+    if (!raw->touch) {
+      if (touch.eventType != LI_TOUCH_EVENT_CANCEL_ALL) {
+        BOOST_LOG(info) << "Creating virtual touch input device"sv;
+        raw->touch = raw->global->fnCreateSyntheticPointerDevice(PT_TOUCH, ARRAYSIZE(raw->touchInfo), POINTER_FEEDBACK_DEFAULT);
+        if (!raw->touch) {
+          auto err = GetLastError();
+          BOOST_LOG(warning) << "Failed to create virtual touch device: "sv << err;
+          return;
+        }
+      } else {
+        // No need to cancel anything if we had no touch input device
+        return;
+      }
+    }
+
+    // Cancel touch repeat callbacks
+    if (raw->touchRepeatTask) {
+      task_pool.cancel(raw->touchRepeatTask);
+      raw->touchRepeatTask = nullptr;
+    }
+
+    // If this is a special request to cancel all touches, do that and return
+    if (touch.eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
+      cancel_all_active_touches(raw);
+      return;
+    }
+
+    // Find or allocate an entry for this touch pointer ID
+    auto pointer = pointer_by_id(raw, touch.pointerId, touch.eventType);
+    if (!pointer) {
+      BOOST_LOG(error) << "No unused pointer entries! Cancelling all active touches!"sv;
+      cancel_all_active_touches(raw);
+      pointer = pointer_by_id(raw, touch.pointerId, touch.eventType);
+    }
+
+    pointer->type = PT_TOUCH;
+
+    auto &touchInfo = pointer->touchInfo;
+    touchInfo.pointerInfo.pointerType = PT_TOUCH;
+
+    // Populate shared pointer info fields
+    populate_common_pointer_info(touchInfo.pointerInfo, touch_port, touch.eventType, touch.x, touch.y);
+
+    touchInfo.touchMask = TOUCH_MASK_NONE;
+
+    // Pressure and contact area only apply to in-contact pointers.
+    //
+    // The clients also pass distance and tool size for hovers, but Windows doesn't
+    // provide APIs to receive that data.
+    if (touchInfo.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) {
+      if (touch.pressureOrDistance != 0.0f) {
+        touchInfo.touchMask |= TOUCH_MASK_PRESSURE;
+
+        // Convert the 0.0f..1.0f float to the 0..1024 range that Windows uses
+        touchInfo.pressure = (UINT32) (touch.pressureOrDistance * 1024);
+      } else {
+        // The default touch pressure is 512
+        touchInfo.pressure = 512;
+      }
+
+      if (touch.contactAreaMajor != 0.0f && touch.contactAreaMinor != 0.0f) {
+        // For the purposes of contact area calculation, we will assume the touches
+        // are at a 45 degree angle if rotation is unknown. This will scale the major
+        // axis value by width and height equally.
+        float rotationAngleDegs = touch.rotation == LI_ROT_UNKNOWN ? 45 : touch.rotation;
+
+        float majorAxisAngle = rotationAngleDegs * (M_PI / 180);
+        float minorAxisAngle = majorAxisAngle + (M_PI / 2);
+
+        // Estimate the contact rectangle
+        float contactWidth = (std::cos(majorAxisAngle) * touch.contactAreaMajor) + (std::cos(minorAxisAngle) * touch.contactAreaMinor);
+        float contactHeight = (std::sin(majorAxisAngle) * touch.contactAreaMajor) + (std::sin(minorAxisAngle) * touch.contactAreaMinor);
+
+        // Convert into screen coordinates centered at the touch location and constrained by screen dimensions
+        touchInfo.rcContact.left = std::max<LONG>(touch_port.offset_x, touchInfo.pointerInfo.ptPixelLocation.x - std::floor(contactWidth / 2));
+        touchInfo.rcContact.right = std::min<LONG>(touch_port.offset_x + touch_port.width, touchInfo.pointerInfo.ptPixelLocation.x + std::ceil(contactWidth / 2));
+        touchInfo.rcContact.top = std::max<LONG>(touch_port.offset_y, touchInfo.pointerInfo.ptPixelLocation.y - std::floor(contactHeight / 2));
+        touchInfo.rcContact.bottom = std::min<LONG>(touch_port.offset_y + touch_port.height, touchInfo.pointerInfo.ptPixelLocation.y + std::ceil(contactHeight / 2));
+
+        touchInfo.touchMask |= TOUCH_MASK_CONTACTAREA;
+      }
     } else {
-      BOOST_LOG(info) << "Gamepad " << id.globalIndex << " will be Xbox 360 controller (default)"sv;
-      selectedGamepadType = Xbox360Wired;
+      touchInfo.pressure = 0;
+      touchInfo.rcContact = {};
     }
 
-    if (selectedGamepadType == Xbox360Wired) {
+    if (touch.rotation != LI_ROT_UNKNOWN) {
+      touchInfo.touchMask |= TOUCH_MASK_ORIENTATION;
+      touchInfo.orientation = touch.rotation;
+    } else {
+      touchInfo.orientation = 0;
+    }
+
+    if (!inject_synthetic_pointer_input(raw->global, raw->touch, raw->touchInfo, raw->activeTouchSlots)) {
+      auto err = GetLastError();
+      BOOST_LOG(warning) << "Failed to inject virtual touch input: "sv << err;
+      return;
+    }
+
+    // Clear pointer flags that should only remain set for one frame
+    touchInfo.pointerInfo.pointerFlags &= ~EDGE_TRIGGERED_POINTER_FLAGS;
+
+    // If we still have an active touch, refresh the touch state periodically
+    if (raw->activeTouchSlots > 1 || touchInfo.pointerInfo.pointerFlags != POINTER_FLAG_NONE) {
+      raw->touchRepeatTask = task_pool.pushDelayed(repeat_touch, ISPI_REPEAT_INTERVAL, raw).task_id;
+    }
+  }
+
+  /**
+   * @brief Sends a pen event to the OS.
+   * @param input The client-specific input context.
+   * @param touch_port The current viewport for translating to screen coordinates.
+   * @param pen The pen event.
+   */
+  void pen_update(client_input_t *input, const touch_port_t &touch_port, const pen_input_t &pen) {
+    auto raw = (client_input_raw_t *) input;
+
+    // Bail if we're not running on an OS that supports virtual pen input
+    if (!raw->global->fnCreateSyntheticPointerDevice || !raw->global->fnInjectSyntheticPointerInput || !raw->global->fnDestroySyntheticPointerDevice) {
+      BOOST_LOG(warning) << "Pen input requires Windows 10 1809 or later"sv;
+      return;
+    }
+
+    // If there's not already a virtual pen device, create one now
+    if (!raw->pen) {
+      if (pen.eventType != LI_TOUCH_EVENT_CANCEL_ALL) {
+        BOOST_LOG(info) << "Creating virtual pen input device"sv;
+        raw->pen = raw->global->fnCreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT);
+        if (!raw->pen) {
+          auto err = GetLastError();
+          BOOST_LOG(warning) << "Failed to create virtual pen device: "sv << err;
+          return;
+        }
+      } else {
+        // No need to cancel anything if we had no pen input device
+        return;
+      }
+    }
+
+    // Cancel pen repeat callbacks
+    if (raw->penRepeatTask) {
+      task_pool.cancel(raw->penRepeatTask);
+      raw->penRepeatTask = nullptr;
+    }
+
+    raw->penInfo.type = PT_PEN;
+
+    auto &penInfo = raw->penInfo.penInfo;
+    penInfo.pointerInfo.pointerType = PT_PEN;
+    penInfo.pointerInfo.pointerId = 0;
+
+    // Populate shared pointer info fields
+    populate_common_pointer_info(penInfo.pointerInfo, touch_port, pen.eventType, pen.x, pen.y);
+
+    // Windows only supports a single pen button, so send all buttons as the barrel button
+    if (pen.penButtons) {
+      penInfo.penFlags |= PEN_FLAG_BARREL;
+    } else {
+      penInfo.penFlags &= ~PEN_FLAG_BARREL;
+    }
+
+    switch (pen.toolType) {
+      default:
+      case LI_TOOL_TYPE_PEN:
+        penInfo.penFlags &= ~PEN_FLAG_ERASER;
+        break;
+      case LI_TOOL_TYPE_ERASER:
+        penInfo.penFlags |= PEN_FLAG_ERASER;
+        break;
+      case LI_TOOL_TYPE_UNKNOWN:
+        // Leave tool flags alone
+        break;
+    }
+
+    penInfo.penMask = PEN_MASK_NONE;
+
+    // Windows doesn't support hover distance, so only pass pressure/distance when the pointer is in contact
+    if ((penInfo.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) && pen.pressureOrDistance != 0.0f) {
+      penInfo.penMask |= PEN_MASK_PRESSURE;
+
+      // Convert the 0.0f..1.0f float to the 0..1024 range that Windows uses
+      penInfo.pressure = (UINT32) (pen.pressureOrDistance * 1024);
+    } else {
+      // The default pen pressure is 0
+      penInfo.pressure = 0;
+    }
+
+    if (pen.rotation != LI_ROT_UNKNOWN) {
+      penInfo.penMask |= PEN_MASK_ROTATION;
+      penInfo.rotation = pen.rotation;
+    } else {
+      penInfo.rotation = 0;
+    }
+
+    // We require rotation and tilt to perform the conversion to X and Y tilt angles
+    if (pen.tilt != LI_TILT_UNKNOWN && pen.rotation != LI_ROT_UNKNOWN) {
+      auto rotationRads = pen.rotation * (M_PI / 180.f);
+      auto tiltRads = pen.tilt * (M_PI / 180.f);
+      auto r = std::sin(tiltRads);
+      auto z = std::cos(tiltRads);
+
+      // Convert polar coordinates into X and Y tilt angles
+      penInfo.penMask |= PEN_MASK_TILT_X | PEN_MASK_TILT_Y;
+      penInfo.tiltX = (INT32) (std::atan2(std::sin(-rotationRads) * r, z) * 180.f / M_PI);
+      penInfo.tiltY = (INT32) (std::atan2(std::cos(-rotationRads) * r, z) * 180.f / M_PI);
+    } else {
+      penInfo.tiltX = 0;
+      penInfo.tiltY = 0;
+    }
+
+    if (!inject_synthetic_pointer_input(raw->global, raw->pen, &raw->penInfo, 1)) {
+      auto err = GetLastError();
+      BOOST_LOG(warning) << "Failed to inject virtual pen input: "sv << err;
+      return;
+    }
+
+    // Clear pointer flags that should only remain set for one frame
+    penInfo.pointerInfo.pointerFlags &= ~EDGE_TRIGGERED_POINTER_FLAGS;
+
+    // If we still have an active pen interaction, refresh the pen state periodically
+    if (penInfo.pointerInfo.pointerFlags != POINTER_FLAG_NONE) {
+      raw->penRepeatTask = task_pool.pushDelayed(repeat_pen, ISPI_REPEAT_INTERVAL, raw).task_id;
+    }
+  }
+
+  void unicode(input_t &input, const char *utf8, int size) {
+    // We can do no worse than one UTF-16 character per byte of UTF-8
+    WCHAR wide[size];
+
+    int chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, size, wide, size);
+    if (chars <= 0) {
+      return;
+    }
+
+    // Send all key down events
+    for (int i = 0; i < chars; i++) {
+      INPUT input {};
+      input.type = INPUT_KEYBOARD;
+      input.ki.wScan = wide[i];
+      input.ki.dwFlags = KEYEVENTF_UNICODE;
+      send_input(input);
+    }
+
+    // Send all key up events
+    for (int i = 0; i < chars; i++) {
+      INPUT input {};
+      input.type = INPUT_KEYBOARD;
+      input.ki.wScan = wide[i];
+      input.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+      send_input(input);
+    }
+  }
+
+  /**
+   * @brief Allocates a new virtual gamepad.
+   * @param input The raw input structure.
+   * @param id The virtual gamepad index.
+   * @param metadata The virtual gamepad metadata.
+   * @param feedback_queue The feedback queue used to transmit virtual gamepad output data.
+   */
+  /**
+   * @brief The virtual gamepad profiles a Duo session can present, and the controller shape each one
+   *        drives.
+   *
+   * These are the profile names upstream used for the Virtual HID Broker backend, minus the ones a Duo
+   * session cannot create. `xone` and `xseries` are absent because the bridge refuses every Xbox One and
+   * Xbox Series profile in the HIDMaestro catalog: each one's product id is claimed by the in-box
+   * xinputhid.inf, which is recorded in the bridge's own load report (xbox-one-original.json 02D1,
+   * xbox-one-s.json 02EA, xbox-series-xs-bt.json 0B13 and four more, out of 329 profiles read), so those
+   * pads reach a Duo session as their Xbox 360 USB identity through the XUSB companion. Offering them
+   * selected a controller shape that was never created and left the web UI promising a device a session
+   * could not make. `switch` and `generic` are absent because the HIDMaestro profiles for those devices
+   * use report layouts this file does not produce.
+   */
+  constexpr std::array<std::pair<std::string_view, DUO_CONTROLLER_TYPE>, 4> duo_gamepad_profiles {{
+    std::pair {"x360"sv, DuoControllerTypeXbox},
+    std::pair {"ds4"sv, DuoControllerTypeDualShock4},
+    std::pair {"ds5"sv, DuoControllerTypeDualSense},
+    std::pair {"ds5e"sv, DuoControllerTypeDualSenseEdge},
+  }};
+
+  int alloc_gamepad(input_t &input, const gamepad_id_t &id, const gamepad_arrival_t &metadata, feedback_queue_t feedback_queue) {
+    // Cast the raw input structure
+    auto raw = (input_raw_t *) input.get();
+
+    // The selected gamepad type
+    DUO_CONTROLLER_TYPE selectedGamepadType = DuoControllerTypeXbox;
+
+    if (const auto profile = std::ranges::find(duo_gamepad_profiles, config::input.gamepad, &std::pair<std::string_view, DUO_CONTROLLER_TYPE>::first); profile != duo_gamepad_profiles.end()) {
+      BOOST_LOG(info) << "Gamepad " << id.globalIndex << " will be a " << profile->first << " controller (manual selection)"sv;
+      selectedGamepadType = profile->second;
+    } else if (metadata.type == LI_CTYPE_PS) {
+      BOOST_LOG(info) << "Gamepad " << id.globalIndex << " will be a DualShock 4 controller (auto-selected by client-reported type)"sv;
+      selectedGamepadType = DuoControllerTypeDualShock4;
+    } else if (config::input.motion_as_ds4 && (metadata.capabilities & (LI_CCAP_ACCEL | LI_CCAP_GYRO))) {
+      BOOST_LOG(info) << "Gamepad " << id.globalIndex << " will be a DualShock 4 controller (auto-selected by motion sensor presence)"sv;
+      selectedGamepadType = DuoControllerTypeDualShock4;
+    } else if (config::input.touchpad_as_ds4 && (metadata.capabilities & LI_CCAP_TOUCHPAD)) {
+      BOOST_LOG(info) << "Gamepad " << id.globalIndex << " will be a DualShock 4 controller (auto-selected by touchpad presence)"sv;
+      selectedGamepadType = DuoControllerTypeDualShock4;
+    } else {
+      BOOST_LOG(info) << "Gamepad " << id.globalIndex << " will be a Xbox 360 controller (default)"sv;
+    }
+
+    if (selectedGamepadType == DuoControllerTypeXbox) {
       if (metadata.capabilities & (LI_CCAP_ACCEL | LI_CCAP_GYRO)) {
         BOOST_LOG(warning) << "Gamepad " << id.globalIndex << " has motion sensors, but they are not usable when emulating an Xbox 360 controller"sv;
       }
@@ -714,567 +1491,396 @@ namespace platf {
       if (metadata.capabilities & LI_CCAP_RGB_LED) {
         BOOST_LOG(warning) << "Gamepad " << id.globalIndex << " has an RGB LED, but it is not usable when emulating an Xbox 360 controller"sv;
       }
-    } else if (selectedGamepadType == DualShock4Wired) {
+    } else if (selectedGamepadType != DuoControllerTypeXbox) {
       if (!(metadata.capabilities & (LI_CCAP_ACCEL | LI_CCAP_GYRO))) {
-        BOOST_LOG(warning) << "Gamepad " << id.globalIndex << " is emulating a DualShock 4 controller, but the client gamepad doesn't have motion sensors active"sv;
+        BOOST_LOG(warning) << "Gamepad " << id.globalIndex << " is emulating a PlayStation controller, but the client gamepad doesn't have motion sensors active"sv;
       }
       if (!(metadata.capabilities & LI_CCAP_TOUCHPAD)) {
-        BOOST_LOG(warning) << "Gamepad " << id.globalIndex << " is emulating a DualShock 4 controller, but the client gamepad doesn't have a touchpad"sv;
+        BOOST_LOG(warning) << "Gamepad " << id.globalIndex << " is emulating a PlayStation controller, but the client gamepad doesn't have a touchpad"sv;
       }
     }
 
-    return raw->vigem->alloc_gamepad_internal(id, feedback_queue, selectedGamepadType);
+    // Allocate a new virtual gamepad
+    return raw->duo->alloc_gamepad_internal(id, feedback_queue, selectedGamepadType);
   }
 
+  /**
+   * @brief Re-points a retained virtual gamepad at the feedback queue of the client that reconnected.
+   * @param input The raw input structure.
+   * @param id The virtual gamepad index.
+   * @param feedback_queue The feedback queue used to transmit virtual gamepad output data.
+   * @returns 0 if the gamepad was rebound.
+   */
   int rebind_gamepad(input_t &input, const gamepad_id_t &id, feedback_queue_t feedback_queue) {
+    // Cast the raw input structure
     auto raw = (input_raw_t *) input.get();
 
-    if (virtualhid::has_gamepad(raw->virtualhid, id.globalIndex)) {
-      return virtualhid::rebind_gamepad(raw->virtualhid, id, std::move(feedback_queue));
-    }
-
-    if (!raw->vigem) {
-      return -1;
-    }
-
-    return raw->vigem->rebind_gamepad(id, std::move(feedback_queue));
+    // Rebind the virtual gamepad
+    return raw->duo->rebind_gamepad(id.globalIndex, feedback_queue);
   }
 
+  /**
+   * @brief Frees the given virtual gamepad.
+   * @param input The raw input structure.
+   * @param nr The virtual gamepad index.
+   */
   void free_gamepad(input_t &input, int nr) {
+    // Cast the raw input structure
     auto raw = (input_raw_t *) input.get();
 
-    if (virtualhid::has_gamepad(raw->virtualhid, nr)) {
-      virtualhid::free_gamepad(raw->virtualhid, nr);
-      return;
-    }
-
-    if (!raw->vigem) {
-      return;
-    }
-
-    raw->vigem->free_target(nr);
+    // Free the virtual gamepad
+    raw->duo->free_target(nr);
   }
 
   /**
-   * @brief Converts the standard button flags into X360 format.
-   * @param gamepad_state The gamepad button/axis state sent from the client.
-   * @return XUSB_BUTTON flags.
+   * @brief Snaps to the analog stick axis boundary.
+   * @param val The analog stick axis.
+   * @return The snapped analog stick axis.
    */
-  static XUSB_BUTTON x360_buttons(const gamepad_state_t &gamepad_state) {
-    int buttons {};
+  static inline uint16_t snap_to_analog_stick_axis_boundary(int16_t val) {
+    // Convert signed range (-32768..32767) to unsigned (0..65535)
+    const uint16_t unsigned_val = static_cast<uint16_t>(static_cast<int32_t>(val) + 32768);
 
-    auto flags = gamepad_state.buttonFlags;
-    if (flags & DPAD_UP) {
-      buttons |= XUSB_GAMEPAD_DPAD_UP;
-    }
-    if (flags & DPAD_DOWN) {
-      buttons |= XUSB_GAMEPAD_DPAD_DOWN;
-    }
-    if (flags & DPAD_LEFT) {
-      buttons |= XUSB_GAMEPAD_DPAD_LEFT;
-    }
-    if (flags & DPAD_RIGHT) {
-      buttons |= XUSB_GAMEPAD_DPAD_RIGHT;
-    }
-    if (flags & START) {
-      buttons |= XUSB_GAMEPAD_START;
-    }
-    if (flags & BACK) {
-      buttons |= XUSB_GAMEPAD_BACK;
-    }
-    if (flags & LEFT_STICK) {
-      buttons |= XUSB_GAMEPAD_LEFT_THUMB;
-    }
-    if (flags & RIGHT_STICK) {
-      buttons |= XUSB_GAMEPAD_RIGHT_THUMB;
-    }
-    if (flags & LEFT_BUTTON) {
-      buttons |= XUSB_GAMEPAD_LEFT_SHOULDER;
-    }
-    if (flags & RIGHT_BUTTON) {
-      buttons |= XUSB_GAMEPAD_RIGHT_SHOULDER;
-    }
-    if (flags & (HOME | MISC_BUTTON)) {
-      buttons |= XUSB_GAMEPAD_GUIDE;
-    }
-    if (flags & A) {
-      buttons |= XUSB_GAMEPAD_A;
-    }
-    if (flags & B) {
-      buttons |= XUSB_GAMEPAD_B;
-    }
-    if (flags & X) {
-      buttons |= XUSB_GAMEPAD_X;
-    }
-    if (flags & Y) {
-      buttons |= XUSB_GAMEPAD_Y;
+    // Distance to the lower bound (0)
+    const uint16_t dist_low = unsigned_val;
+
+    // Distance to the upper bound (65535)
+    const uint16_t dist_high = 65535 - unsigned_val;
+
+    // We're close enough to the lower boundary
+    if (dist_low <= 10) {
+      return 0;
     }
 
-    return (XUSB_BUTTON) buttons;
+    // We're close enough to the upper boundary
+    if (dist_high <= 10) {
+      return 65535;
+    }
+
+    // Keep the original value
+    return unsigned_val;
   }
 
   /**
-   * @brief Update an X360 report from Sunshine gamepad state.
+   * @brief Converts the client's d-pad flags into a HIDMaestro hat position.
+   * @param flags The client button mask.
+   * @return 0 when nothing is held, otherwise the octant clockwise from north: 1 = up, 3 = right,
+   *         5 = down, 7 = left, with the diagonals on the even values.
+   */
+  static uint32_t duo_hat(std::uint32_t flags) {
+    const bool up = (flags & DPAD_UP) != 0;
+    const bool down = (flags & DPAD_DOWN) != 0;
+    const bool left = (flags & DPAD_LEFT) != 0;
+    const bool right = (flags & DPAD_RIGHT) != 0;
+
+    if (up && right) {
+      return 2;  // Northeast
+    }
+    if (right && down) {
+      return 4;  // Southeast
+    }
+    if (down && left) {
+      return 6;  // Southwest
+    }
+    if (left && up) {
+      return 8;  // Northwest
+    }
+    if (up) {
+      return 1;  // North
+    }
+    if (right) {
+      return 3;  // East
+    }
+    if (down) {
+      return 5;  // South
+    }
+    if (left) {
+      return 7;  // West
+    }
+    return 0;  // Neutral
+  }
+
+  /**
+   * @brief Fills a controller's semantic frame from the state the client sent.
+   *
+   * This is the whole of Duo's gamepad encoding on this side. Which descriptor field each value ends up
+   * in is decided by the controller's own HIDMaestro profile, because the profiles do not agree: Xbox
+   * 360 carries its triggers as a combined Z plus a separate Vx/Vy pair, Xbox One and Series put them on
+   * Z/Rz as 10-bit fields, and the Sony profiles put the right stick on Z/Rz and the triggers on Rx/Ry.
+   * Deciding it here instead is what previously fed one fixed layout to every profile.
+   *
    * @param gamepad The gamepad to update.
    * @param gamepad_state The gamepad button/axis state sent from the client.
    */
-  static void x360_update_state(gamepad_context_t &gamepad, const gamepad_state_t &gamepad_state) {
-    auto &report = gamepad.report.x360;
+  static void duo_update_state(gamepad_context_t &gamepad, const gamepad_state_t &gamepad_state) {
+    auto &state = gamepad.state;
+    const auto flags = gamepad_state.buttonFlags;
 
-    report.wButtons = x360_buttons(gamepad_state);
-    report.bLeftTrigger = gamepad_state.lt;
-    report.bRightTrigger = gamepad_state.rt;
-    report.sThumbLX = gamepad_state.lsX;
-    report.sThumbLY = gamepad_state.lsY;
-    report.sThumbRX = gamepad_state.rsX;
-    report.sThumbRY = gamepad_state.rsY;
-  }
+    // Sticks. The client reports a signed axis with up positive; HID sticks are down-positive, so the
+    // vertical axes are flipped here rather than per profile.
+    state.leftStickX = snap_to_analog_stick_axis_boundary(gamepad_state.lsX) / 65535.0f;
+    state.leftStickY = (65535 - snap_to_analog_stick_axis_boundary(gamepad_state.lsY)) / 65535.0f;
+    state.rightStickX = snap_to_analog_stick_axis_boundary(gamepad_state.rsX) / 65535.0f;
+    state.rightStickY = (65535 - snap_to_analog_stick_axis_boundary(gamepad_state.rsY)) / 65535.0f;
 
-  static DS4_DPAD_DIRECTIONS ds4_dpad(const gamepad_state_t &gamepad_state) {
-    if (auto flags = gamepad_state.buttonFlags; flags & DPAD_UP) {
-      if (flags & DPAD_RIGHT) {
-        return DS4_BUTTON_DPAD_NORTHEAST;
-      } else if (flags & DPAD_LEFT) {
-        return DS4_BUTTON_DPAD_NORTHWEST;
-      } else {
-        return DS4_BUTTON_DPAD_NORTH;
-      }
-    }
+    // Triggers arrive as 0..255 and are normalized here; the profile scales them into whatever width it
+    // declares, which is 10 bits on the Xbox One family and 8 on the Sony pads.
+    state.leftTrigger = gamepad_state.lt / 255.0f;
+    state.rightTrigger = gamepad_state.rt / 255.0f;
 
-    else if (flags & DPAD_DOWN) {
-      if (flags & DPAD_RIGHT) {
-        return DS4_BUTTON_DPAD_SOUTHEAST;
-      } else if (flags & DPAD_LEFT) {
-        return DS4_BUTTON_DPAD_SOUTHWEST;
-      } else {
-        return DS4_BUTTON_DPAD_SOUTH;
-      }
-    }
+    state.hat = duo_hat(flags);
 
-    else if (flags & DPAD_RIGHT) {
-      return DS4_BUTTON_DPAD_EAST;
+    // Buttons. HOME is the console's own button, so it is Guide for every family: the Xbox profiles
+    // route it to the descriptor's System Main Menu bit or to the GIP payload, and the Sony profiles
+    // route it to PS through their buttonMap. MISC_BUTTON is the DualSense mic mute, which HIDMaestro
+    // models as the vendor-extra Misc1 slot rather than as Guide, so it no longer doubles up.
+    std::uint32_t buttons = 0;
+    if ((flags & A) != 0) {
+      buttons |= DUO_HID_BUTTON_A;
     }
-
-    else if (flags & DPAD_LEFT) {
-      return DS4_BUTTON_DPAD_WEST;
+    if ((flags & B) != 0) {
+      buttons |= DUO_HID_BUTTON_B;
     }
-
-    return DS4_BUTTON_DPAD_NONE;
-  }
-
-  /**
-   * @brief Converts the standard button flags into DS4 format.
-   * @param gamepad_state The gamepad button/axis state sent from the client.
-   * @return DS4_BUTTONS flags.
-   */
-  static DS4_BUTTONS ds4_buttons(const gamepad_state_t &gamepad_state) {
-    int buttons {};
-
-    auto flags = gamepad_state.buttonFlags;
-    if (flags & LEFT_STICK) {
-      buttons |= DS4_BUTTON_THUMB_LEFT;
+    if ((flags & X) != 0) {
+      buttons |= DUO_HID_BUTTON_X;
     }
-    if (flags & RIGHT_STICK) {
-      buttons |= DS4_BUTTON_THUMB_RIGHT;
+    if ((flags & Y) != 0) {
+      buttons |= DUO_HID_BUTTON_Y;
     }
-    if (flags & LEFT_BUTTON) {
-      buttons |= DS4_BUTTON_SHOULDER_LEFT;
+    if ((flags & LEFT_BUTTON) != 0) {
+      buttons |= DUO_HID_BUTTON_LEFT_BUMPER;
     }
-    if (flags & RIGHT_BUTTON) {
-      buttons |= DS4_BUTTON_SHOULDER_RIGHT;
+    if ((flags & RIGHT_BUTTON) != 0) {
+      buttons |= DUO_HID_BUTTON_RIGHT_BUMPER;
     }
-    if (flags & START) {
-      buttons |= DS4_BUTTON_OPTIONS;
+    if ((flags & BACK) != 0) {
+      buttons |= DUO_HID_BUTTON_BACK;
     }
-    if (flags & BACK) {
-      buttons |= DS4_BUTTON_SHARE;
+    if ((flags & START) != 0) {
+      buttons |= DUO_HID_BUTTON_START;
     }
-    if (flags & A) {
-      buttons |= DS4_BUTTON_CROSS;
+    if ((flags & LEFT_STICK) != 0) {
+      buttons |= DUO_HID_BUTTON_LEFT_STICK;
     }
-    if (flags & B) {
-      buttons |= DS4_BUTTON_CIRCLE;
+    if ((flags & RIGHT_STICK) != 0) {
+      buttons |= DUO_HID_BUTTON_RIGHT_STICK;
     }
-    if (flags & X) {
-      buttons |= DS4_BUTTON_SQUARE;
+    if ((flags & HOME) != 0) {
+      buttons |= DUO_HID_BUTTON_GUIDE;
     }
-    if (flags & Y) {
-      buttons |= DS4_BUTTON_TRIANGLE;
+    if ((flags & TOUCHPAD_BUTTON) != 0) {
+      buttons |= DUO_HID_BUTTON_TOUCHPAD;
+    }
+    if ((flags & MISC_BUTTON) != 0) {
+      buttons |= DUO_HID_BUTTON_MISC1;
+    }
+    // The DualSense Edge carries two paddle pairs, the rear buttons and the front Fn buttons. The
+    // client numbers them; HIDMaestro names them by side and pair.
+    if ((flags & PADDLE1) != 0) {
+      buttons |= DUO_HID_BUTTON_LEFT_PADDLE2;
+    }
+    if ((flags & PADDLE2) != 0) {
+      buttons |= DUO_HID_BUTTON_RIGHT_PADDLE2;
+    }
+    if ((flags & PADDLE3) != 0) {
+      buttons |= DUO_HID_BUTTON_LEFT_PADDLE;
+    }
+    if ((flags & PADDLE4) != 0) {
+      buttons |= DUO_HID_BUTTON_RIGHT_PADDLE;
     }
 
-    if (gamepad_state.lt > 0) {
-      buttons |= DS4_BUTTON_TRIGGER_LEFT;
-    }
-    if (gamepad_state.rt > 0) {
-      buttons |= DS4_BUTTON_TRIGGER_RIGHT;
-    }
-
-    return (DS4_BUTTONS) buttons;
-  }
-
-  static DS4_SPECIAL_BUTTONS ds4_special_buttons(const gamepad_state_t &gamepad_state) {
-    int buttons {};
-
-    if (gamepad_state.buttonFlags & HOME) {
-      buttons |= DS4_SPECIAL_BUTTON_PS;
-    }
-
-    // Allow either PS4/PS5 clickpad button or Xbox Series X share button to activate DS4 clickpad
-    if (gamepad_state.buttonFlags & (TOUCHPAD_BUTTON | MISC_BUTTON)) {
-      buttons |= DS4_SPECIAL_BUTTON_TOUCHPAD;
-    }
-
-    // PlayStation-style emulation: check if BACK should also trigger touchpad click
-    if (config::input.ds4_back_as_touchpad_click && virtualhid::configured_gamepad_supports_touchpad() && (gamepad_state.buttonFlags & BACK)) {
-      buttons |= DS4_SPECIAL_BUTTON_TOUCHPAD;
-    }
-
-    return (DS4_SPECIAL_BUTTONS) buttons;
-  }
-
-  static std::uint8_t to_ds4_triggerX(std::int16_t v) {
-    return (v + std::numeric_limits<std::uint16_t>::max() / 2 + 1) / 257;
-  }
-
-  static std::uint8_t to_ds4_triggerY(std::int16_t v) {
-    auto new_v = -((std::numeric_limits<std::uint16_t>::max() / 2 + v - 1)) / 257;
-
-    return new_v == 0 ? 0xFF : (std::uint8_t) new_v;
+    state.buttons = buttons;
   }
 
   /**
-   * @brief Update a DS4 report from Sunshine gamepad state.
-   * @param gamepad The gamepad to update.
-   * @param gamepad_state The gamepad button/axis state sent from the client.
-   */
-  static void ds4_update_state(gamepad_context_t &gamepad, const gamepad_state_t &gamepad_state) {
-    auto &report = gamepad.report.ds4.Report;
-
-    report.wButtons = static_cast<uint16_t>(ds4_buttons(gamepad_state)) | static_cast<uint16_t>(ds4_dpad(gamepad_state));
-    report.bSpecial = ds4_special_buttons(gamepad_state);
-
-    report.bTriggerL = gamepad_state.lt;
-    report.bTriggerR = gamepad_state.rt;
-
-    report.bThumbLX = to_ds4_triggerX(gamepad_state.lsX);
-    report.bThumbLY = to_ds4_triggerY(gamepad_state.lsY);
-
-    report.bThumbRX = to_ds4_triggerX(gamepad_state.rsX);
-    report.bThumbRY = to_ds4_triggerY(gamepad_state.rsY);
-  }
-
-  /**
-   * @brief Sends DS4 input with updated timestamps and repeats to keep timestamp updated.
-   * @details Some applications require updated timestamps values to register DS4 input.
-   * @param vigem The global ViGEm context object.
-   * @param nr The global gamepad index.
-   */
-  void ds4_update_ts_and_send(vigem_t *vigem, int nr) {
-    auto &gamepad = vigem->gamepads[nr];
-
-    // Cancel any pending updates. We will requeue one here when we're finished.
-    if (gamepad.repeat_task) {
-      task_pool.cancel(gamepad.repeat_task);
-      gamepad.repeat_task = nullptr;
-    }
-
-    if (gamepad.gp && vigem_target_is_attached(gamepad.gp.get())) {
-      auto now = std::chrono::steady_clock::now();
-      auto delta_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now - gamepad.last_report_ts);
-
-      // Timestamp is reported in 5.333us units
-      gamepad.report.ds4.Report.wTimestamp += (uint16_t) (delta_ns.count() / 5333);
-
-      // Send the report to the virtual device
-      auto status = vigem_target_ds4_update_ex(vigem->client.get(), gamepad.gp.get(), gamepad.report.ds4);
-      if (!VIGEM_SUCCESS(status)) {
-        BOOST_LOG(warning) << "Couldn't send gamepad input to ViGEm ["sv << util::hex(status).to_string_view() << ']';
-        return;
-      }
-
-      // Repeat at least every 100ms to keep the 16-bit timestamp field from overflowing
-      gamepad.last_report_ts = now;
-      gamepad.repeat_task = task_pool.pushDelayed(ds4_update_ts_and_send, 100ms, vigem, nr).task_id;
-    }
-  }
-
-  /**
-   * @brief Submit updated Sunshine gamepad state to the virtual device.
+   * @brief Updates virtual gamepad with the provided gamepad state.
    * @param input The input context.
    * @param nr The gamepad index to update.
    * @param gamepad_state The gamepad button/axis state sent from the client.
    */
   void gamepad_update(input_t &input, int nr, const gamepad_state_t &gamepad_state) {
-    auto raw = (input_raw_t *) input.get();
-    if (virtualhid::has_gamepad(raw->virtualhid, nr)) {
-      virtualhid::gamepad_update(raw->virtualhid, nr, gamepad_state);
-      return;
-    }
+    auto duo = ((input_raw_t *) input.get())->duo;
 
-    auto *vigem = raw->vigem.get();
-
-    // If there is no gamepad support
-    if (!vigem) {
-      return;
-    }
-
-    auto &gamepad = vigem->gamepads[nr];
+    auto &gamepad = duo->gamepads[nr];
     if (!gamepad.gp) {
       return;
     }
 
-    VIGEM_ERROR status;
-
-    if (vigem_target_get_type(gamepad.gp.get()) == Xbox360Wired) {
-      x360_update_state(gamepad, gamepad_state);
-      status = vigem_target_x360_update(vigem->client.get(), gamepad.gp.get(), gamepad.report.x360);
-      if (!VIGEM_SUCCESS(status)) {
-        BOOST_LOG(warning) << "Couldn't send gamepad input to ViGEm ["sv << util::hex(status).to_string_view() << ']';
-      }
-    } else {
-      ds4_update_state(gamepad, gamepad_state);
-      ds4_update_ts_and_send(vigem, nr);
-    }
-  }
-
-  std::uint16_t vigem::scale_rumble(std::uint8_t strength) {
-    return strength * 256;
-  }
-
-  bool vigem::update_touch(DS4_REPORT_EX &ds4_report, std::map<std::uint32_t, std::uint8_t> &pointer_id_map, std::byte &available_pointers, const gamepad_touch_t &touch) {
-    auto &report = ds4_report.Report;
-
-    uint8_t pointerIndex {};
-    if (touch.eventType == LI_TOUCH_EVENT_DOWN) {
-      if ((available_pointers & std::byte {0x1}) != std::byte {0}) {
-        // Reserve pointer index 0 for this touch
-        pointer_id_map[touch.pointerId] = pointerIndex = 0;
-        available_pointers &= ~(std::byte {1} << pointerIndex);
-
-        // Set pointer 0 down
-        report.sCurrentTouch.bIsUpTrackingNum1 = std::to_integer<uint8_t>(std::byte {report.sCurrentTouch.bIsUpTrackingNum1} & ~std::byte {0x80});
-        report.sCurrentTouch.bIsUpTrackingNum1++;
-      } else if ((available_pointers & std::byte {0x2}) != std::byte {0}) {
-        // Reserve pointer index 1 for this touch
-        pointer_id_map[touch.pointerId] = pointerIndex = 1;
-        available_pointers &= ~(std::byte {1} << pointerIndex);
-
-        // Set pointer 1 down
-        report.sCurrentTouch.bIsUpTrackingNum2 = std::to_integer<uint8_t>(std::byte {report.sCurrentTouch.bIsUpTrackingNum2} & ~std::byte {0x80});
-        report.sCurrentTouch.bIsUpTrackingNum2++;
-      } else {
-        BOOST_LOG(warning) << "No more free pointer indices! Did the client miss an touch up event?"sv;
-        return false;
-      }
-    } else if (touch.eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
-      // Raise both pointers
-      report.sCurrentTouch.bIsUpTrackingNum1 = std::to_integer<uint8_t>(std::byte {report.sCurrentTouch.bIsUpTrackingNum1} | std::byte {0x80});
-      report.sCurrentTouch.bIsUpTrackingNum2 = std::to_integer<uint8_t>(std::byte {report.sCurrentTouch.bIsUpTrackingNum2} | std::byte {0x80});
-
-      // Remove all pointer index mappings
-      pointer_id_map.clear();
-
-      // All pointers are now available
-      available_pointers = std::byte {0x3};
-    } else {
-      auto i = pointer_id_map.find(touch.pointerId);
-      if (i == pointer_id_map.end()) {
-        BOOST_LOG(warning) << "Pointer ID not found! Did the client miss a touch down event?"sv;
-        return false;
-      }
-
-      pointerIndex = (*i).second;
-
-      if (touch.eventType == LI_TOUCH_EVENT_UP || touch.eventType == LI_TOUCH_EVENT_CANCEL) {
-        // Remove the pointer index mapping
-        pointer_id_map.erase(i);
-
-        // Set pointer up
-        if (pointerIndex == 0) {
-          report.sCurrentTouch.bIsUpTrackingNum1 = std::to_integer<uint8_t>(std::byte {report.sCurrentTouch.bIsUpTrackingNum1} | std::byte {0x80});
-        } else {
-          report.sCurrentTouch.bIsUpTrackingNum2 = std::to_integer<uint8_t>(std::byte {report.sCurrentTouch.bIsUpTrackingNum2} | std::byte {0x80});
-        }
-
-        // Free the pointer index
-        available_pointers |= (std::byte {1} << pointerIndex);
-      } else if (touch.eventType != LI_TOUCH_EVENT_MOVE) {
-        BOOST_LOG(warning) << "Unsupported touch event for gamepad: "sv << (uint32_t) touch.eventType;
-        return false;
-      }
-    }
-
-    // Touchpad is 1920x943 according to ViGEm
-    uint16_t x = touch.x * 1920;
-    uint16_t y = touch.y * 943;
-    std::array<std::byte, 3> touchData = {
-      static_cast<std::byte>(x & 0xFF),  // Low 8 bits of X
-      static_cast<std::byte>((x >> 8 & 0x0F) | (y & 0x0F) << 4),  // High 4 bits of X and low 4 bits of Y
-      static_cast<std::byte>(y >> 4 & 0xFF)  // High 8 bits of Y
-    };
-
-    report.sCurrentTouch.bPacketCounter++;
-    if (touch.eventType != LI_TOUCH_EVENT_CANCEL_ALL) {
-      if (pointerIndex == 0) {
-        memcpy(report.sCurrentTouch.bTouchData1, touchData.data(), touchData.size());
-      } else {
-        memcpy(report.sCurrentTouch.bTouchData2, touchData.data(), touchData.size());
-      }
-    }
-
-    return true;
-  }
-
-  void vigem::update_battery(DS4_REPORT_EX &ds4_report, const gamepad_battery_t &battery) {
-    // For details on the report format of these battery level fields, see:
-    // https://github.com/torvalds/linux/blob/946c6b59c56dc6e7d8364a8959cb36bf6d10bc37/drivers/hid/hid-playstation.c#L2305-L2314
-
-    auto &report = ds4_report.Report;
-    auto battery_status = std::byte {report.bBatteryLvlSpecial};
-
-    // Update the battery state if it is known
-    switch (battery.state) {
-      case LI_BATTERY_STATE_CHARGING:
-      case LI_BATTERY_STATE_DISCHARGING:
-        if (battery.state == LI_BATTERY_STATE_CHARGING) {
-          battery_status |= std::byte {0x10};  // Connected via USB
-        } else {
-          battery_status &= ~std::byte {0x10};  // Not connected via USB
-        }
-
-        // If there was a special battery status set before, clear that and
-        // initialize the battery level to 50%. It will be overwritten below
-        // if the actual percentage is known.
-        if ((battery_status & std::byte {0xF}) > std::byte {0xA}) {
-          battery_status = (battery_status & ~std::byte {0xF}) | std::byte {0x5};
-        }
-        break;
-
-      case LI_BATTERY_STATE_FULL:
-        battery_status = std::byte {0x1B};  // USB + Battery Full
-        report.bBatteryLvl = 0xFF;
-        break;
-
-      case LI_BATTERY_STATE_NOT_PRESENT:
-      case LI_BATTERY_STATE_NOT_CHARGING:
-        battery_status = std::byte {0x1F};  // USB + Charging Error
-        break;
-
-      default:
-        break;
-    }
-
-    // Update the battery level if it is known
-    if (battery.percentage != LI_BATTERY_PERCENTAGE_UNKNOWN) {
-      report.bBatteryLvl = battery.percentage * 255 / 100;
-
-      // Don't overwrite low nibble if there's a special status there (see above)
-      if ((battery_status & std::byte {0x10}) != std::byte {0} && (battery_status & std::byte {0xF}) <= std::byte {0xA}) {
-        battery_status = (battery_status & ~std::byte {0xF}) | static_cast<std::byte>((battery.percentage + 5) / 10);
-      }
-    }
-
-    report.bBatteryLvlSpecial = std::to_integer<uint8_t>(battery_status);
+    duo_update_state(gamepad, gamepad_state);
+    duo->SendState(nr, gamepad.state);
   }
 
   /**
-   * @brief Sends a gamepad touch event to the OS.
+   * @brief Handles a gamepad touchpad event.
+   *
+   * The client identifies a contact by pointer id; a DualShock 4 and a DualSense identify it by which of
+   * their two touch records is occupied. A contact that goes down takes the first free record and keeps
+   * it until it is lifted, so two contacts in flight never trade places mid-gesture.
+   *
+   * The client gives coordinates as 0.0 to 1.0 across the pad; the pad describes its own surface as
+   * 1920 x 943 and puts those units in its touch records, so the scaling happens here.
+   *
+   * A record nobody is holding is left clear, and the bridge writes a clear record as lifted. That is what
+   * separates a touchpad nobody is touching from one that reads as a finger pressed at its top-left corner.
+   *
    * @param input The global input context.
    * @param touch The touch event.
    */
   void gamepad_touch(input_t &input, const gamepad_touch_t &touch) {
-    auto raw = (input_raw_t *) input.get();
-    if (virtualhid::has_gamepad(raw->virtualhid, touch.id.globalIndex)) {
-      virtualhid::gamepad_touch(raw->virtualhid, touch);
-      return;
-    }
+    auto duo = ((input_raw_t *) input.get())->duo;
 
-    auto *vigem = raw->vigem.get();
-
-    // If there is no gamepad support
-    if (!vigem) {
-      return;
-    }
-
-    auto &gamepad = vigem->gamepads[touch.id.globalIndex];
+    auto &gamepad = duo->gamepads[touch.id.globalIndex];
     if (!gamepad.gp) {
       return;
     }
 
-    // Touch is only supported on DualShock 4 controllers
-    if (vigem_target_get_type(gamepad.gp.get()) != DualShock4Wired) {
+    // Touch is only reported by the controllers that have a touchpad.
+    if (gamepad.type == DuoControllerTypeXbox) {
       return;
     }
 
-    if (vigem::update_touch(gamepad.report.ds4, gamepad.pointer_id_map, gamepad.available_pointers, touch)) {
-      ds4_update_ts_and_send(vigem, touch.id.globalIndex);
+    // One touch record of the frame: whether it is occupied, and where.
+    auto set_record = [&gamepad](uint8_t record, ULONG active, ULONG x, ULONG y) {
+      switch (record) {
+        case 0:
+          gamepad.state.touchpadFinger0Active = active;
+          gamepad.state.touchpadFinger0X = x;
+          gamepad.state.touchpadFinger0Y = y;
+          break;
+        case 1:
+          gamepad.state.touchpadFinger1Active = active;
+          gamepad.state.touchpadFinger1X = x;
+          gamepad.state.touchpadFinger1Y = y;
+          break;
+      }
+    };
+
+    uint8_t record = 0;
+    if (touch.eventType == LI_TOUCH_EVENT_DOWN) {
+      if (gamepad.available_pointers & 0x1) {
+        gamepad.pointer_id_map[touch.pointerId] = record = 0;
+        gamepad.available_pointers = (uint8_t) (gamepad.available_pointers & ~0x1u);
+      } else if (gamepad.available_pointers & 0x2) {
+        gamepad.pointer_id_map[touch.pointerId] = record = 1;
+        gamepad.available_pointers = (uint8_t) (gamepad.available_pointers & ~0x2u);
+      } else {
+        BOOST_LOG(warning) << "No more free touchpad records! Did the client miss a touch up event?"sv;
+        return;
+      }
+    } else if (touch.eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
+      set_record(0, 0, 0, 0);
+      set_record(1, 0, 0, 0);
+
+      gamepad.pointer_id_map.clear();
+      gamepad.available_pointers = 0x3;
+    } else {
+      auto mapping = gamepad.pointer_id_map.find(touch.pointerId);
+      if (mapping == gamepad.pointer_id_map.end()) {
+        BOOST_LOG(warning) << "Touchpad record not found! Did the client miss a touch down event?"sv;
+        return;
+      }
+
+      record = mapping->second;
+      if (touch.eventType == LI_TOUCH_EVENT_UP || touch.eventType == LI_TOUCH_EVENT_CANCEL) {
+        gamepad.pointer_id_map.erase(mapping);
+        gamepad.available_pointers = (uint8_t) (gamepad.available_pointers | (1u << record));
+      } else if (touch.eventType != LI_TOUCH_EVENT_MOVE) {
+        BOOST_LOG(warning) << "Unsupported touchpad event for gamepad: "sv << (uint32_t) touch.eventType;
+        return;
+      }
     }
+
+    if (touch.eventType != LI_TOUCH_EVENT_CANCEL_ALL) {
+      // Clamp into the pad's own touchpad space. A contact is never reported past the last coordinate the
+      // pad can name, which is one short of the extent.
+      auto to_pad = [](float value, float extent) -> ULONG {
+        if (value <= 0.0f) {
+          return 0;
+        }
+        if (value >= 1.0f) {
+          return (ULONG) (extent - 1.0f);
+        }
+        return (ULONG) (value * extent);
+      };
+
+      bool lifted = touch.eventType == LI_TOUCH_EVENT_UP || touch.eventType == LI_TOUCH_EVENT_CANCEL;
+      set_record(record, lifted ? 0u : 1u, to_pad(touch.x, duo_touchpad_width), to_pad(touch.y, duo_touchpad_height));
+    }
+
+    duo->SendState(touch.id.globalIndex, gamepad.state);
   }
 
   /**
-   * @brief Sends a gamepad motion event to the OS.
+   * @brief Handles a gamepad motion event.
+   *
+   * The client reports an accelerometer in m/s^2 and a gyroscope in deg/s; the pad's own report carries
+   * counts, and its profile names the byte each count belongs at. Converting here is what keeps that
+   * division: this file decides what a count means, DuoHid decides where it is written.
+   *
    * @param input The global input context.
    * @param motion The motion event.
    */
   void gamepad_motion(input_t &input, const gamepad_motion_t &motion) {
-    auto raw = (input_raw_t *) input.get();
-    if (virtualhid::has_gamepad(raw->virtualhid, motion.id.globalIndex)) {
-      virtualhid::gamepad_motion(raw->virtualhid, motion);
-      return;
-    }
+    auto duo = ((input_raw_t *) input.get())->duo;
 
-    auto *vigem = raw->vigem.get();
-
-    // If there is no gamepad support
-    if (!vigem) {
-      return;
-    }
-
-    auto &gamepad = vigem->gamepads[motion.id.globalIndex];
+    auto &gamepad = duo->gamepads[motion.id.globalIndex];
     if (!gamepad.gp) {
       return;
     }
 
-    // Motion is only supported on DualShock 4 controllers
-    if (vigem_target_get_type(gamepad.gp.get()) != DualShock4Wired) {
+    // Motion is only reported by the controllers whose profiles carry the sensors.
+    if (gamepad.type == DuoControllerTypeXbox) {
       return;
     }
 
-    ds4_update_motion(gamepad, motion.motionType, motion.x, motion.y, motion.z);
-    ds4_update_ts_and_send(vigem, motion.id.globalIndex);
+    switch (motion.motionType) {
+      case LI_MOTION_TYPE_ACCEL:
+        duo_put_motion(gamepad.state, duo_accel_counts(motion.x), duo_accel_counts(motion.y), duo_accel_counts(motion.z), &DuoHidGamepadState_t::accelX, &DuoHidGamepadState_t::accelY, &DuoHidGamepadState_t::accelZ);
+        break;
+      case LI_MOTION_TYPE_GYRO:
+        // The client names rotation by the axis it is about, which is the same naming these pads use for
+        // their gyroscope fields: x is pitch, y is yaw, z is roll.
+        duo_put_motion(gamepad.state, duo_gyro_counts(motion.x), duo_gyro_counts(motion.y), duo_gyro_counts(motion.z), &DuoHidGamepadState_t::gyroPitch, &DuoHidGamepadState_t::gyroYaw, &DuoHidGamepadState_t::gyroRoll);
+        break;
+      default:
+        BOOST_LOG(warning) << "Unknown gamepad motion sensor type: "sv << (uint32_t) motion.motionType;
+        return;
+    }
+
+    duo->SendState(motion.id.globalIndex, gamepad.state);
   }
 
   /**
    * @brief Sends a gamepad battery event to the OS.
+   *
+   * The charge the player's own pad is at arrives here: the client measures it and sends a battery packet,
+   * and this is where it reaches the report of the pad the game sees. It is the only route a virtual pad
+   * has to a battery, because it does not have one - the byte is whatever the caller states, so stating
+   * nothing is not neutral either: a Sony report at level 0 reads as a flat cell, which is a controller
+   * forever on the edge of dying in whatever shows the charge. A pad whose profile declares no battery byte
+   * is unaffected, because the bridge writes only what the profile declares, and a client that never sends
+   * a packet leaves the resting state set where the frame is created: a full cell, on charge, powered over
+   * USB.
+   *
    * @param input The global input context.
    * @param battery The battery event.
    */
   void gamepad_battery(input_t &input, const gamepad_battery_t &battery) {
-    auto raw = (input_raw_t *) input.get();
-    if (virtualhid::has_gamepad(raw->virtualhid, battery.id.globalIndex)) {
-      virtualhid::gamepad_battery(raw->virtualhid, battery);
-      return;
-    }
+    auto duo = ((input_raw_t *) input.get())->duo;
 
-    auto *vigem = raw->vigem.get();
-
-    // If there is no gamepad support
-    if (!vigem) {
-      return;
-    }
-
-    auto &gamepad = vigem->gamepads[battery.id.globalIndex];
+    auto &gamepad = duo->gamepads[battery.id.globalIndex];
     if (!gamepad.gp) {
       return;
     }
 
-    // Battery is only supported on DualShock 4 controllers
-    if (vigem_target_get_type(gamepad.gp.get()) != DualShock4Wired) {
-      return;
-    }
+    const duo_battery_fields_t carried {gamepad.state.batteryLevel, gamepad.state.batteryCharging, gamepad.state.batteryFull};
+    const auto charge = duo_battery_from_packet(battery.state, battery.percentage, carried);
 
-    vigem::update_battery(gamepad.report.ds4, battery);
-    ds4_update_ts_and_send(vigem, battery.id.globalIndex);
+    gamepad.state.batteryLevel = charge.level;
+    gamepad.state.batteryCharging = charge.charging;
+    gamepad.state.batteryFull = charge.full;
+
+    duo->SendState(battery.id.globalIndex, gamepad.state);
   }
 
   void freeInput(input_raw_t *input) {
@@ -1282,45 +1888,23 @@ namespace platf {
   }
 
   std::vector<supported_gamepad_t> &supported_gamepads(input_t *input) {
-    static std::vector<supported_gamepad_t> gps;
-    if (!input || !input->get()) {
-      gps = virtualhid::static_supported_gamepads();
-      return gps;
-    }
+    static std::vector<supported_gamepad_t> gamepads;
+    gamepads.clear();
 
-    const auto raw = (input_raw_t *) input->get();
     if (config::input.gamepad_driver == config::GAMEPAD_DRIVER_NONE) {
-      gps.clear();
-      return gps;
+      return gamepads;
     }
 
-    if (config::input.gamepad_driver == config::GAMEPAD_DRIVER_VIGEMBUS) {
-      gps = vigembus_supported_gamepads(raw->vigem != nullptr);
-      return gps;
+    // A virtual gamepad needs DuoHid.dll to have loaded and initialized for this session.
+    const auto available = input != nullptr && ((input_raw_t *) input->get())->duo != nullptr;
+    const auto reason = available ? "" : "gamepads.hidmaestro-not-available";
+
+    gamepads.emplace_back(std::string {"auto"}, available, reason);
+    for (const auto &[name, type] : duo_gamepad_profiles) {
+      gamepads.emplace_back(std::string {name}, available, reason);
     }
 
-    if (!raw->virtualhid.runtime) {
-      if (config::input.gamepad_driver == config::GAMEPAD_DRIVER_VIRTUALHID) {
-        gps = virtualhid::static_supported_gamepads();
-        for (auto &gamepad : gps) {
-          gamepad.is_enabled = false;
-          gamepad.reason_disabled = "gamepads.virtualhid-not-available";
-        }
-      } else {
-        gps = vigembus_supported_gamepads(raw->vigem != nullptr);
-      }
-      return gps;
-    }
-
-    const auto &capabilities = raw->virtualhid.runtime->capabilities();
-    const auto licensed = !capabilities.requires_installed_driver || lvh::get_license_status().license.licensed();
-    if (const auto use_virtualhid = virtualhid::should_use_gamepad_runtime(capabilities, config::input.gamepad_driver, licensed); !use_virtualhid && config::input.gamepad_driver != config::GAMEPAD_DRIVER_VIRTUALHID) {
-      gps = vigembus_supported_gamepads(raw->vigem != nullptr);
-      return gps;
-    }
-
-    gps = virtualhid::supported_gamepads(raw->virtualhid.runtime.get(), raw->vigem != nullptr, licensed);
-    return gps;
+    return gamepads;
   }
 
   /**
@@ -1330,20 +1914,20 @@ namespace platf {
   platform_caps::caps_t get_capabilities() {
     platform_caps::caps_t caps = 0;
 
-    if (config::input.gamepad_driver != config::GAMEPAD_DRIVER_NONE && virtualhid::configured_gamepad_supports_controller_extensions()) {
+    // A touchpad and motion sensors reach the host through the profiles that have them. Xbox-shaped
+    // profiles - the one Xbox entry Duo has, which is the 360 - report neither, so advertising them for
+    // that selection would promise a client a touchpad and IMU its session will never show.
+    if (config::input.gamepad != "x360"sv) {
       caps |= platform_caps::controller_touch;
     }
 
-    if (config::input.native_pen_touch) {
-      const auto runtime = virtualhid::create_runtime();
-      if (runtime) {
-        const auto &capabilities = runtime->capabilities();
-        if (capabilities.supports_touchscreen || capabilities.supports_pen_tablet) {
-          caps |= platform_caps::pen_touch;
-        }
-      } else {
-        BOOST_LOG(warning) << "Unable to create libvirtualhid runtime for touch/pen capability detection"sv;
+    // We support pen and touch input on Win10 1809+
+    if (GetProcAddress(GetModuleHandleA("user32.dll"), "CreateSyntheticPointerDevice") != nullptr) {
+      if (config::input.native_pen_touch) {
+        caps |= platform_caps::pen_touch;
       }
+    } else {
+      BOOST_LOG(warning) << "Touch input requires Windows 10 1809 or later"sv;
     }
 
     return caps;

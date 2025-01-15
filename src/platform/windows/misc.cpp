@@ -316,13 +316,13 @@ namespace platf {
    * @param elevated Whether the command should run with elevated privileges.
    */
   HANDLE retrieve_users_token(bool elevated) {
-    DWORD consoleSessionId;
+    DWORD consoleSessionId = 0xFFFFFFFF;
     HANDLE userToken;
     TOKEN_ELEVATION_TYPE elevationType;
     DWORD dwSize;
 
     // Get the session ID of the active console session
-    consoleSessionId = WTSGetActiveConsoleSessionId();
+    ProcessIdToSessionId(GetCurrentProcessId(), &consoleSessionId);
     if (0xFFFFFFFF == consoleSessionId) {
       // If there is no active console session, log a warning and return null
       BOOST_LOG(warning) << "There isn't an active user session, therefore it is not possible to execute commands under the users profile.";
@@ -1212,16 +1212,6 @@ namespace platf {
 
     // Promote ourselves to high priority class
     SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
-
-    // Modify NVIDIA control panel settings again, in case they have been changed externally since sunshine launch
-    if (nvprefs_instance.load()) {
-      if (!nvprefs_instance.owning_undo_file()) {
-        nvprefs_instance.restore_from_and_delete_undo_file_if_exists();
-      }
-      nvprefs_instance.modify_application_profile();
-      nvprefs_instance.modify_global_profile();
-      nvprefs_instance.unload();
-    }
 
     // Enable low latency mode on all connected WLAN NICs if wlanapi.dll is available
     if (fn_WlanOpenHandle) {

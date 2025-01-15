@@ -372,12 +372,36 @@ TEST_F(ConfigConsistencyTest, AllConfigOptionsExistInAllFiles) {
     "flags"  // Internal config flags, not user-configurable
   };
 
+  // Options the Duo build still parses but deliberately does not offer in the WebUI: Duo assigns the
+  // display, the audio endpoint and the capture path per session, and the WebUI selectors for them were
+  // removed along with the backends they configured. They stay documented, and they stay settable by hand.
+  const std::set<std::string, std::less<>> webUiHiddenOptions = {
+    "adapter_name",
+    "audio_sink",
+    "capture",
+    "dd_config_revert_on_disconnect",
+    "dd_configuration_option",
+    "external_audio",
+    "install_steam_audio_drivers",
+    "output_name",
+    "system_tray",
+    "virtual_sink"
+  };
+
   std::vector<std::string> missingFromFiles;
 
   // Check that all config.cpp options exist in other files (except internal ones)
   for (const auto &option : cppOptions) {
     if (internalOptions.contains(option)) {
       continue;  // Skip internal options
+    }
+
+    if (webUiHiddenOptions.contains(option)) {
+      if (!isOptionInMd(option, mdOptions)) {
+        missingFromFiles.push_back(std::format("configuration.md missing: {}", option));
+      }
+
+      continue;
     }
 
     validateOptionExistence(option, htmlOptions, mdOptions, jsonOptions, missingFromFiles);
